@@ -21,9 +21,11 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <net/if.h>
-#include <net/ethernet.h>
-#include <linux/if_packet.h>
+#include <linux/if.h>         /* ifreq, IFNAMSIZ, RTA_* macros */
+#include <linux/if_link.h>    /* IFLA_*, IFLA_RTA */
+#include <linux/if_packet.h>  /* struct sockaddr_ll */
+#include <linux/rtnetlink.h>  /* nlmsghdr, NLM_F_*, NLMSG_*, RTM_GETLINK */
+#include <linux/sockios.h>    /* SIOCGIFHWADDR */
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +38,15 @@
 #define ETH_HDR_LEN 14
 #define ARP_HDR_LEN 28
 #define BUF_LEN (ETH_HDR_LEN + ARP_HDR_LEN + 16)
+#ifndef ETH_P_ARP
+#define ETH_P_ARP 0x0806
+#endif
+#ifndef NLA_HDRLEN
+#define NLA_HDRLEN 8
+#endif
+
+/* libc (avoids net/if.h vs linux/if.h clash on the host). */
+int if_nametoindex(const char *ifname);
 
 struct arp_msg {
   uint16_t hw;      /* 1 = Ethernet */
@@ -86,6 +97,108 @@ static long now_ms(void)
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* Read MAC via RTNETLINK RTM_GETLINK dump (works where /sys is denied). */
+static int read_mac_netlink(const char *ifname, uint8_t out[6])
+{
+  int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+  if (fd < 0)
+    return 0;
+  struct {
+    struct nlmsghdr nh;
+    struct ifinfomsg ifm;
+  } req;
+  memset(&req, 0, sizeof(req));
+  req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+  req.nh.nlmsg_type = RTM_GETLINK;
+  req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  req.ifm.ifi_family = AF_UNSPEC;
+  if (send(fd, &req, req.nh.nlmsg_len, 0) < 0) {
+    close(fd);
+    return 0;
+  }
+
+  int found = 0;
+  char buf[65536];
+  for (;;) {
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0)
+      break;
+    struct nlmsghdr *h = (struct nlmsghdr *)buf;
+    for (; NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
+      if (h->nlmsg_type == NLMSG_DONE)
+        goto done;
+      if (h->nlmsg_type == NLMSG_ERROR)
+        goto done;
+      if (h->nlmsg_type != RTM_NEWLINK)
+        continue;
+      struct ifinfomsg *ifm = (struct ifinfomsg *)NLMSG_DATA(h);
+      struct rtattr *rta = IFLA_RTA(ifm);
+      int len = NLMSG_PAYLOAD(h, sizeof(*ifm));
+      uint8_t mac[6] = {0};
+      int have_mac = 0, have_name = 0;
+      char name[IFNAMSIZ] = {0};
+      for (; RTA_OK(rta, (unsigned)len); rta = RTA_NEXT(rta, len)) {
+        if (rta->rta_type == IFLA_ADDRESS &&
+            rta->rta_len >= RTA_LENGTH(6)) {
+          memcpy(mac, RTA_DATA(rta), 6);
+          have_mac = 1;
+        } else if (rta->rta_type == IFLA_IFNAME &&
+                   rta->rta_len > NLA_HDRLEN) {
+          int l = rta->rta_len - NLA_HDRLEN;
+          if (l >= (int)sizeof(name))
+            l = sizeof(name) - 1;
+          memcpy(name, RTA_DATA(rta), l);
+          have_name = 1;
+        }
+      }
+      if (have_name && have_mac && strcmp(name, ifname) == 0) {
+        memcpy(out, mac, 6);
+        found = 1;
+        break;
+      }
+    }
+  }
+done:
+  close(fd);
+  return found;
+}
+
+/* Read the interface MAC: sysfs -> RTNETLINK -> SIOCGIFHWADDR. */
+static int read_mac_sysfs(const char *ifname, uint8_t out[6])
+{
+  char path[128];
+  snprintf(path, sizeof(path), "/sys/class/net/%s/address", ifname);
+  FILE *f = fopen(path, "r");
+  if (f) {
+    char line[32] = {0};
+    int ok = fgets(line, sizeof(line), f) != NULL;
+    fclose(f);
+    if (ok) {
+      parse_mac(line, out);
+      return 1;
+    }
+    fprintf(stderr, "arp_spoof: short read on %s\n", path);
+  } else {
+    fprintf(stderr, "arp_spoof: fopen(%s): %s\n", path, strerror(errno));
+  }
+  if (read_mac_netlink(ifname, out))
+    return 1;
+  int cfd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (cfd < 0)
+    return 0;
+  struct ifreq ifr;
+  memset(&ifr, 0, sizeof(ifr));
+  strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+  if (ioctl(cfd, SIOCGIFHWADDR, &ifr) < 0) {
+    fprintf(stderr, "arp_spoof: SIOCGIFHWADDR: %s\n", strerror(errno));
+    close(cfd);
+    return 0;
+  }
+  memcpy(out, ifr.ifr_hwaddr.sa_data, 6);
+  close(cfd);
+  return 1;
 }
 
 /* Read MAC for an IP from /proc/net/arp (kernel ARP cache). 0 on miss. */
@@ -156,16 +269,10 @@ int main(int argc, char **argv)
   }
 
   if (!mac_set) { /* default: claim our own MAC */
-    int cfd = socket(AF_INET, SOCK_DGRAM, 0);
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
-    if (ioctl(cfd, SIOCGIFHWADDR, &ifr) < 0) {
-      perror("arp_spoof: SIOCGIFHWADDR");
+    if (!read_mac_sysfs(ifname, spoof_mac)) {
+      fprintf(stderr, "arp_spoof: cannot read MAC of '%s'\n", ifname);
       return 1;
     }
-    memcpy(spoof_mac, ifr.ifr_hwaddr.sa_data, 6);
-    close(cfd);
   }
 
   int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));

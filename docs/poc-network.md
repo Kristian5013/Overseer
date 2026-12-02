@@ -82,3 +82,29 @@ SIGTERM to `overseerd`: `tc qdisc del`, nft flush, stop the spoof task. Verify:
   sessions; M2 = session netns option.
 - **SELinux** denials for AF_PACKET/nft from the KernelSU context: watch `dmesg`.
 - **Wi-Fi** quirks: active-only spoof, no monitor mode.
+
+## Device findings (2026-12-03, validated on S25 Ultra)
+
+- **`/sys` is EACCES for processes whose executable lives in `/data/local/tmp`
+  (label `shell_data_file`) under the KernelSU context** — while the *same* binary
+  from `/system/bin` reads `/sys/class/net/*` fine. `/proc` and `/dev` are unaffected.
+  Workaround used: read MAC via RTNETLINK `RTM_GETLINK` (in `arp_spoof.c`), which
+  is also the M2 production path. For M2, keep `overseerd`'s executable in a
+  location with a permissive label, or go netlink-only.
+- **All netlink classes are OK as true root** (ROUTE, GENERIC=nl80211, TC, DEV,
+  XFRM). Earlier GENERIC/TC EACCES was an artifact of running as uid 2000 (shell),
+  not a ksu-context restriction.
+- **`su -c` chain quirk:** commands *after* an external binary in the same
+  `su -c` string run as uid 2000 (`u:r:shell:s0`), not root. Use
+  `su -c 'sh -c "<binary> ..."'` or run a script as the first command
+  (`tools/poc/02_run_spoof.sh` does this).
+- **Kernel headers:** NDK r30's `struct ifinfomsg` is the minimal 16-byte form;
+  wire size verified empirically on kernel 6.6.127 (hexdump of `RTM_GETLINK`
+  dump: attributes start at offset 32 = nlmsghdr 16 + ifinfomsg 16, parsed
+  clean with `IFLA_RTA`/`RTA_OK`/`RTA_NEXT`). Use
+  `NLMSG_PAYLOAD(h, sizeof(*ifm))`, not `ifi_u.len`.
+- **`rtattr` is not `nlattr`:** link attributes use `struct rtattr`
+  (`__u16 rta_len; __u16 rta_type;` — len first, type second, 4-byte header,
+  type's high byte = flags). Hand-rolled parsers that read it the `nlattr`
+  way (`type, flags, len`) produce garbage attribute names. Use the kernel
+  macros (`RTA_OK`, `RTA_NEXT`, `RTA_PAYLOAD`, `RTA_DATA`).
