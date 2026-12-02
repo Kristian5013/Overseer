@@ -20,7 +20,28 @@ adb shell su -c 'sh /data/local/tmp/01_caps.sh'
 Pass criteria: `NETEM_OK`, `TBF_OK`, `CLSACT_INGRESS_OK` (or documented fallback),
 `wlan0` visible in the root netns, default route present, nft/iptables backend identified.
 
-Live results (2026-12-03): <fill>
+Live results (2026-12-03, S25 Ultra / SM-S938N, kernel 6.6.127, home Wi-Fi 192.168.45.0/24):
+
+- root: `uid=0`, `u:r:ksu:s0`, SELinux Enforcing
+- netns: **initial netns** (`4026531840`) — `wlan0` directly visible, no netd
+  namespace split. No netns work needed for M1.
+- `wlan0`: 192.168.45.98/24, MAC `c2:b3:99:d4:e3:10`; default route
+  `via 192.168.45.1 dev wlan0` (table `wlan0`); gateway MAC
+  `38:f4:5e:13:d9:41` already REACHABLE in the ARP cache.
+- tc: `NETEM_OK`, `NETEM_RATE_OK`, `ROOT_TBF_OK`, `CLSACT_INGRESS_OK`.
+  Child-level tbf is ENOENT — use root-level htb + classes (verified below).
+- Throttle topology verified live: `htb root handle 1:` +
+  `class 1:10 htb rate 2mbit` + `tc filter ... handle 0x101 fw classid 1:10`
+  (fw filter wants **hex** handle; decimal fails). u32 filters OK; matchall
+  not built. Class counters readable via `tc -s class show dev <if>`.
+- nftables: no `nft` binary; `iptables` (nft backend) present with Android's
+  built-in mangle chains (`connmark_mangle_INPUT`, `wakeupctrl_mangle_INPUT`, …).
+  M1 uses iptables mangle MARK; C core goes to libnftnl directly.
+- wifi: no `iw` → raw nl80211 netlink (as specced).
+- bt: no `/dev/hci*` nodes (qbt2000 nodes present) — investigate in M4.
+- Extras: Tailscale `tun1` active, cellular `rmnet_data1` UP.
+
+**All pass criteria met.**
 
 ## Step 1 — discovery
 
@@ -34,9 +55,10 @@ Verify on victim: `ip neigh show <gw>` → our MAC. Traffic now transits the pho
 
 ## Step 3 — per-destination throttle
 
-- **down:** nft/iptables mangle `POSTROUTING -d <victim> -j MARK --set-mark 101` →
-  `tc` on `wlan0` egress: root htb + class per mark, tbf rate 2 mbit (+ netem delay
-  option).
+- **down:** iptables mangle `POSTROUTING -d <victim> -j MARK --set-mark 0x101` →
+  `tc` on `wlan0` egress: `root htb handle 1:` + `class 1:10 htb rate 2mbit`
+  (+ netem child for delay/jitter), `tc filter ... handle 0x101 fw classid 1:10`.
+  Verified on-device 2026-12-03.
 - **up:** `clsact` ingress on `wlan0` + fwmark (depends on `CLSACT_INGRESS_OK`);
   otherwise document the limit and proceed with down only.
 
