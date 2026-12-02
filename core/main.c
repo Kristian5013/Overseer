@@ -6,6 +6,8 @@
  * Build (host):   cc -std=c23 -Wall -Wextra -O2 core/main.c -o build/overseerd
  * Usage:          build/overseerd [--socket PATH] [--version]
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "overseer.h"
 
 #include <errno.h>
@@ -15,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -32,10 +35,10 @@ static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
 /* ---- module registry ---- */
 
-static overseer_module_t *g_modules[OVERSEER_MAX_MODULES];
+static const overseer_module_t *g_modules[OVERSEER_MAX_MODULES];
 static int g_nmodules = 0;
 
-static void module_register(overseer_module_t *m)
+static void module_register(const overseer_module_t *m)
 {
   if (g_nmodules < OVERSEER_MAX_MODULES)
     g_modules[g_nmodules++] = m;
