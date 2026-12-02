@@ -1,0 +1,12 @@
+build/
+*.o
+*.a
+*.so
+*.out
+.DS_Store
+.idea/
+.gradle/
+app/app/build/
+*.apk
+*.aab
+__pycache__/
