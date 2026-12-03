@@ -17,6 +17,7 @@
 #include "overseer.h"
 
 #include <errno.h>
+#include <arpa/inet.h>
 #include <net/if.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +28,13 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/pkt_sched.h>
+#include <linux/pkt_cls.h>
+#include <linux/if_ether.h>
+
+/* Nested-attr type flag (kernel NLA_FLAG / user NLA_F_NESTED). */
+#ifndef NLA_FLAG
+#define NLA_FLAG 0x8000
+#endif
 
 /* tcmsg (linux/rtnetlink.h) is a fixed-size wire struct; assert it so
  * a header change cannot shift the attribute area. */
@@ -154,14 +162,32 @@ int ovr_tc_qdisc_add_root(const char *dev, const char *kind)
   /* Attributes live AFTER the tcmsg, at NLMSG_DATA + TC_HDR_LEN. */
   struct rtattr *a =
       (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + TC_HDR_LEN);
-  h->nlmsg_len =
-      (unsigned)(NLMSG_ALIGN(h->nlmsg_len) + attr_put(a, TCA_KIND, kind,
-                                                      strlen(kind) + 1));
-  a = (struct rtattr *)((uint8_t *)a + RTA_ALIGN(a->rta_len));
-  /* TCA_OPTIONS: u32 zero — simple roots ignore it. */
-  uint32_t zero = 0;
-  h->nlmsg_len = (unsigned)(NLMSG_ALIGN(h->nlmsg_len) +
-                            attr_put(a, TCA_OPTIONS, &zero, sizeof(zero)));
+  int kind_len = attr_put(a, TCA_KIND, kind, strlen(kind) + 1);
+  a = (struct rtattr *)((uint8_t *)a + RTA_ALIGN(kind_len));
+
+  if (strcmp(kind, "htb") == 0) {
+    /* HTB qdisc init requires the TCA_OPTIONS nest carrying
+     * TCA_HTB_INIT (struct tc_htb_glob, version 3) — kernel htb_init
+     * rejects -EINVAL without it (old kernels treat it as optional,
+     * same message satisfies both). */
+    struct rtattr *nest = a;
+    nest->rta_type = TCA_OPTIONS | NLA_FLAG;
+    nest->rta_len = 0;
+    struct rtattr *inner = (struct rtattr *)(nest + 1);
+    struct tc_htb_glob g;
+    memset(&g, 0, sizeof(g));
+    g.version = 3; /* HTB_VER 0x30011 >> 16 == TC_HTB_MAJOR */
+    int ilen = attr_put(inner, TCA_HTB_INIT, &g, sizeof(g));
+    nest->rta_len = RTA_LENGTH(0) + RTA_ALIGN(ilen);
+    h->nlmsg_len =
+        (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(TC_HDR_LEN)) + kind_len +
+                   nest->rta_len);
+  } else {
+    /* No options for simple roots — the CLI sends nothing beyond
+     * TCA_KIND, and nlmsg_len must cover exactly tcmsg + KIND. */
+    h->nlmsg_len =
+        (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(TC_HDR_LEN)) + kind_len);
+  }
   int rc = nl_request(fd, h);
   close(fd);
   return rc;
@@ -338,4 +364,208 @@ int ovr_tc_qdisc_show(const char *dev, char *buf, size_t len)
   if (off == 0 && found == 0)
     snprintf(buf, len, "(none)\n");
   return found;
+}
+
+/* ---- htb class + u32 filter (M2 throttle scenario) ----
+ *
+ * The session qdisc is htb at root handle 1: (0x00010000). Classes are
+ * 1:<minor>; the u32 filter matches L3 dst (off 16) and diverts to the
+ * class via TCA_U32_CLASSID + TC_U32_TERMINAL (iproute2 "flowid").
+ * Wire layouts follow the kernel: htb_change_class (sch_htb.c) reads
+ * TCA_OPTIONS as a nest containing TCA_HTB_PARMS (struct tc_htb_opt);
+ * u32_change (cls_u32.c) reads TCA_OPTIONS as a nest containing
+ * TCA_U32_SEL (struct tc_u32_sel + inline keys) and TCA_U32_CLASSID.
+ */
+
+_Static_assert(sizeof(struct tc_u32_key) == 16, "tc_u32_key wire size");
+
+int ovr_tc_class_add(const char *dev, unsigned minor, uint32_t rate_bps)
+{
+  if (!ovr_devname_valid(dev) || minor == 0 || minor > 0xFFFF ||
+      rate_bps == 0)
+    return -1;
+  unsigned ifi = if_nametoindex(dev);
+  if (!ifi)
+    return -1;
+  int fd = nl_open();
+  if (fd < 0)
+    return -1;
+
+  uint8_t buf[NLMSG_HDRLEN + TC_HDR_LEN + 128] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  struct tcmsg *t = (struct tcmsg *)NLMSG_DATA(h);
+  unsigned handle = OVR_QDISC_HANDLE | minor; /* 1:<minor> */
+  tcmsg_init(t, (int)ifi, handle, OVR_QDISC_HANDLE);
+  h->nlmsg_type = RTM_NEWTCLASS;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+  h->nlmsg_seq = 5;
+  h->nlmsg_pid = 0;
+  h->nlmsg_len = NLMSG_LENGTH(TC_HDR_LEN);
+
+  struct rtattr *a =
+      (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + TC_HDR_LEN);
+  int len1 = attr_put(a, TCA_KIND, "htb", 4);
+  a = (struct rtattr *)((uint8_t *)a + RTA_ALIGN(len1));
+
+  /* Nested TCA_OPTIONS with one TCA_HTB_PARMS (struct tc_htb_opt). */
+  struct rtattr *nest = a;
+  nest->rta_type = TCA_OPTIONS | NLA_FLAG;
+  nest->rta_len = 0;
+  struct rtattr *inner = (struct rtattr *)(nest + 1);
+
+  struct tc_htb_opt opt;
+  memset(&opt, 0, sizeof(opt));
+  /* v7.3+ psched: tc_ratespec.rate is BYTES/second (kernel does
+   * rate_bytes_ps = max(conf->rate, TCA_HTB_RATE64); no cell_log/rtab). */
+  opt.rate.rate = rate_bps / 8;
+  opt.ceil.rate = rate_bps / 8; /* no ceil given: cap == rate */
+  int len2 = attr_put(inner, TCA_HTB_PARMS, &opt, sizeof(opt));
+  nest->rta_len = RTA_LENGTH(0) + RTA_ALIGN(len2);
+
+  h->nlmsg_len = (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(TC_HDR_LEN)) +
+                            len1 + nest->rta_len);
+  int rc = nl_request(fd, h);
+  close(fd);
+  return rc;
+}
+
+int ovr_tc_class_del(const char *dev, unsigned minor)
+{
+  if (!ovr_devname_valid(dev) || minor == 0 || minor > 0xFFFF)
+    return -1;
+  unsigned ifi = if_nametoindex(dev);
+  if (!ifi)
+    return -1;
+  int fd = nl_open();
+  if (fd < 0)
+    return -1;
+
+  uint8_t buf[NLMSG_HDRLEN + TC_HDR_LEN + 32] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  struct tcmsg *t = (struct tcmsg *)NLMSG_DATA(h);
+  tcmsg_init(t, (int)ifi, OVR_QDISC_HANDLE | minor, OVR_QDISC_HANDLE);
+  h->nlmsg_type = RTM_DELTCLASS;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 6;
+  h->nlmsg_pid = 0;
+  h->nlmsg_len = NLMSG_LENGTH(TC_HDR_LEN);
+  struct rtattr *a =
+      (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + TC_HDR_LEN);
+  h->nlmsg_len = (unsigned)(NLMSG_ALIGN(h->nlmsg_len) +
+                            attr_put(a, TCA_KIND, "htb", 4));
+  int rc = nl_request(fd, h);
+  close(fd);
+  return rc;
+}
+
+int ovr_tc_filter_add(const char *dev, const char *dst_ip, unsigned minor)
+{
+  if (!ovr_devname_valid(dev) || minor == 0 || minor > 0xFFFF)
+    return -1;
+  struct in_addr d;
+  if (inet_pton(AF_INET, dst_ip, &d) != 1)
+    return -1;
+  unsigned ifi = if_nametoindex(dev);
+  if (!ifi)
+    return -1;
+  int fd = nl_open();
+  if (fd < 0)
+    return -1;
+
+  uint8_t buf[NLMSG_HDRLEN + TC_HDR_LEN + 128] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  struct tcmsg *t = (struct tcmsg *)NLMSG_DATA(h);
+  /* handle 0 = kernel assigns a kid; tcm_info encodes prio (maj) and
+   * the protocol (min, __be16) — TC_H_MAKE(0, ETH_P_IP). */
+  tcmsg_init(t, (int)ifi, 0, OVR_QDISC_HANDLE);
+  t->tcm_info = TC_H_MAKE(0, htons(ETH_P_IP));
+  h->nlmsg_type = RTM_NEWTFILTER;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+  h->nlmsg_seq = 7;
+  h->nlmsg_pid = 0;
+  h->nlmsg_len = NLMSG_LENGTH(TC_HDR_LEN);
+
+  struct rtattr *a =
+      (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + TC_HDR_LEN);
+  int len1 = attr_put(a, TCA_KIND, "u32", 4);
+  a = (struct rtattr *)((uint8_t *)a + RTA_ALIGN(len1));
+
+  /* Nested TCA_OPTIONS: TCA_U32_SEL (sel + inline key) +
+   * TCA_U32_CLASSID (divert target, iproute2 "flowid"). */
+  struct rtattr *nest = a;
+  nest->rta_type = TCA_OPTIONS | NLA_FLAG;
+  nest->rta_len = 0;
+  struct rtattr *inner = (struct rtattr *)(nest + 1);
+
+  /* 16-byte u32 sel header (flags..hmask, natural alignment — the pad
+   * byte after nkeys is part of the ABI, exactly like the UAPI struct).
+   * Explicit so we don't depend on the sysroot's tc_u32_sel (which may
+   * carry a flexible keys[] and trip clang). */
+  struct ovr_u32_selhdr {
+    uint8_t flags;
+    uint8_t offshift;
+    uint8_t nkeys;
+    uint16_t offmask; /* be16 */
+    uint16_t off;
+    int16_t offoff;
+    int16_t hoff;
+    uint32_t hmask; /* be32 */
+  };
+  _Static_assert(sizeof(struct ovr_u32_selhdr) == 16, "sel header ABI");
+  struct tc_u32_key key1;
+
+  struct ovr_u32_selhdr sel;
+  memset(&sel, 0, sizeof(sel));
+  sel.flags = TC_U32_TERMINAL;
+  sel.nkeys = 1;
+  memset(&key1, 0, sizeof(key1));
+  key1.val = d.s_addr;    /* network order */
+  key1.mask = htonl(0xFFFFFFFF); /* exact match */
+  key1.off = 16; /* L3 offset of the IPv4 dst field */
+  key1.offmask = 0;
+  uint8_t u32_payload[32];
+  memcpy(u32_payload, &sel, sizeof(sel));
+  memcpy(u32_payload + sizeof(sel), &key1, sizeof(key1));
+  int len2 = attr_put(inner, TCA_U32_SEL, u32_payload,
+                      sizeof(sel) + sizeof(key1));
+  inner = (struct rtattr *)((uint8_t *)inner + RTA_ALIGN(len2));
+  uint32_t classid = OVR_QDISC_HANDLE | minor;
+  int len3 = attr_put(inner, TCA_U32_CLASSID, &classid, sizeof(classid));
+  nest->rta_len = RTA_LENGTH(0) + RTA_ALIGN(len2) + RTA_ALIGN(len3);
+
+  h->nlmsg_len = (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(TC_HDR_LEN)) +
+                            len1 + nest->rta_len);
+  int rc = nl_request(fd, h);
+  close(fd);
+  return rc;
+}
+
+/* Delete filters under the session root: kernel semantics — prio 0 flushes
+ * the whole chain, but only when protocol/handle/kind are all unset
+ * (tc_del_tfilter in cls_api.c). This is exactly what "tc filter del dev X
+ * parent 1:" does. The session owns the qdisc, so a chain flush is the
+ * clean undo. */
+int ovr_tc_filter_del(const char *dev)
+{
+  if (!ovr_devname_valid(dev))
+    return -1;
+  unsigned ifi = if_nametoindex(dev);
+  if (!ifi)
+    return -1;
+  int fd = nl_open();
+  if (fd < 0)
+    return -1;
+
+  uint8_t buf[NLMSG_HDRLEN + TC_HDR_LEN + 32] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  struct tcmsg *t = (struct tcmsg *)NLMSG_DATA(h);
+  tcmsg_init(t, (int)ifi, 0, OVR_QDISC_HANDLE);
+  h->nlmsg_type = RTM_DELTFILTER;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 8;
+  h->nlmsg_pid = 0;
+  h->nlmsg_len = NLMSG_LENGTH(TC_HDR_LEN);
+  int rc = nl_request(fd, h);
+  close(fd);
+  return rc;
 }

@@ -3,6 +3,7 @@
 #define OVERSEER_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define OVERSEER_VERSION "0.1.0-m2"
 #define OVERSEER_MAX_MODULES 8
@@ -88,5 +89,14 @@ int ovr_tc_root_kind(const char *dev, char *out, size_t len);
 int ovr_tc_qdisc_show(const char *dev, char *buf, size_t len);
 /* [a-z0-9._-@], 1..15 chars — safe to embed in netlink/tc strings. */
 int ovr_devname_valid(const char *d);
+
+/* M2 htb throttle: class + u32 filter under the session root qdisc
+ * (handle 1:). minor = classid minor (1:<minor>). The u32 filter
+ * matches L3 dst IP and diverts to the class (kernel assigns the
+ * filter handle; filter_del removes the whole proto set under root). */
+int ovr_tc_class_add(const char *dev, unsigned minor, uint32_t rate_bps);
+int ovr_tc_class_del(const char *dev, unsigned minor);
+int ovr_tc_filter_add(const char *dev, const char *dst_ip, unsigned minor);
+int ovr_tc_filter_del(const char *dev);
 
 #endif /* OVERSEER_H */

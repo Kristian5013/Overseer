@@ -75,7 +75,51 @@ r=$($CLI '{"cmd":"net.tc.show","args":{"dev":"vethovs"}}')
 expect '0:4294967295' "$r" "residual diff = 0: root back to handle 0"
 expect 'noqueue' "$r" "residual diff = 0: default kind restored"
 
-# 3. SIGTERM auto-restore
+# 3. throttle session: htb root + class + u32 filter, cross-checked
+#    against the iproute2 CLI (independent reader of kernel state)
+r=$($CLI '{"cmd":"session.start","args":{"name":"m2throttle"}}')
+expect '"ok":true' "$r" "throttle: session.start"
+r=$($CLI '{"cmd":"net.tc.add","args":{"dev":"vethovs","kind":"htb"}}')
+expect '"ok":true' "$r" "throttle: htb root grafted"
+r=$($CLI '{"cmd":"net.tc.class","args":{"dev":"vethovs","minor":10,"rate_bps":2000000}}')
+expect '"ok":true' "$r" "throttle: htb class 1:10 @2mbit"
+# iproute2 >=7 displays classid minors in hex: minor 10 decimal = "1:a";
+# the dump line is "class htb 1:a root ..." (kind before classid)
+tc class show dev "$DEV" 2>/dev/null | grep -qE '^class htb 1:(a|10) ' \
+  && ok "throttle: kernel shows 1:10 htb (tc CLI)" \
+  || bad "throttle: tc class show: $(tc class show dev $DEV 2>/dev/null)"
+r=$($CLI '{"cmd":"net.tc.filter","args":{"dev":"vethovs","dst":"192.168.45.142","minor":10}}')
+expect '"ok":true' "$r" "throttle: u32 filter -> 1:10"
+f=$(tc filter show dev "$DEV" 2>/dev/null)
+expect 'u32' "$f" "throttle: kernel shows u32 filter"
+# 192.168.45.142 as u32 hex = c0a82d8e (iproute2 may show either form)
+case "$f" in
+  *c0a82d8e*|*192.168.45.142*) ok "throttle: filter matches dst 192.168.45.142" ;;
+  *) bad "throttle: filter dst missing (got: $f)" ;;
+esac
+case "$f" in
+  *"flowid 1:a"*|*"flowid 1:10"*) ok "throttle: filter diverts to class 1:10" ;;
+  *) bad "throttle: no flowid 1:10 (got: $f)" ;;
+esac
+r=$($CLI '{"cmd":"session.stop"}')
+expect '"failures":0' "$r" "throttle: session.stop clean (filter->class->root undo)"
+tc qdisc show dev "$DEV" 2>/dev/null | grep -q 'noqueue 0: root' \
+  && ok "throttle: root back to default noqueue" \
+  || bad "throttle: root not default: $(tc qdisc show dev $DEV 2>/dev/null)"
+[ -z "$(tc class show dev $DEV 2>/dev/null)" ] \
+  && ok "throttle: classes cleaned up" || bad "throttle: residual classes: $(tc class show dev $DEV)"
+[ -z "$(tc filter show dev $DEV 2>/dev/null)" ] \
+  && ok "throttle: filters cleaned up" || bad "throttle: residual filters: $(tc filter show dev $DEV)"
+
+# 4. tc.class refused when root is not htb
+$CLI '{"cmd":"session.start","args":{"name":"m2nhtb"}}' >/dev/null
+$CLI '{"cmd":"net.tc.add","args":{"dev":"vethovs","kind":"noqueue"}}' >/dev/null
+r=$($CLI '{"cmd":"net.tc.class","args":{"dev":"vethovs","minor":10,"rate_bps":2000000}}')
+expect 'need htb' "$r" "tc.class on non-htb root refused"
+r=$($CLI '{"cmd":"session.stop"}')
+expect '"failures":0' "$r" "nhtb session stop clean"
+
+# 5. SIGTERM auto-restore
 $CLI '{"cmd":"session.start","args":{"name":"m2term"}}' >/dev/null
 $CLI '{"cmd":"net.tc.add","args":{"dev":"vethovs","kind":"pfifo_fast"}}' >/dev/null
 kill -TERM "$D"
@@ -87,7 +131,7 @@ case "$r" in
   *) bad "daemon still running after SIGTERM ($r)" ;;
 esac
 
-# 4. final kernel state: default root, handle 0
+# 6. final kernel state: default root, handle 0
 tc qdisc show dev "$DEV" 2>/dev/null | grep -q 'noqueue 0: root' && ok "kernel clean: default root restored" || bad "kernel not clean: $(tc qdisc show dev $DEV 2>/dev/null)"
 
 rm -f "$SOCK"

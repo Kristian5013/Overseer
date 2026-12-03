@@ -13,6 +13,7 @@
 
 #include <net/if.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int net_init(overseer_ctx_t *ctx) { (void)ctx; return 0; }
@@ -42,6 +43,25 @@ static int net_undo(overseer_ctx_t *ctx, const char *undo_cmd)
   if (strncmp(undo_cmd, "tc.del:", 7) == 0) {
     snprintf(dev, sizeof(dev), "%s", undo_cmd + 7);
     rc = ovr_tc_qdisc_del_root(dev);
+    return rc == 0 ? 0 : -1;
+  }
+  if (strncmp(undo_cmd, "tc.delclass:", 12) == 0) {
+    const char *rest = undo_cmd + 12;
+    const char *colon = strrchr(rest, ':');
+    if (!colon)
+      return -2;
+    size_t l = (size_t)(colon - rest);
+    if (l == 0 || l >= sizeof(dev))
+      return -2;
+    memcpy(dev, rest, l);
+    dev[l] = 0;
+    unsigned minor = (unsigned)atoi(colon + 1);
+    rc = ovr_tc_class_del(dev, minor);
+    return rc == 0 ? 0 : -1;
+  }
+  if (strncmp(undo_cmd, "tc.delfilter:", 13) == 0) {
+    snprintf(dev, sizeof(dev), "%s", undo_cmd + 13);
+    rc = ovr_tc_filter_del(dev);
     return rc == 0 ? 0 : -1;
   }
   if (strncmp(undo_cmd, "tc.add:", 7) == 0) {
@@ -129,6 +149,96 @@ static int net_dispatch(overseer_ctx_t *ctx, const char *cmd,
     snprintf(out, out_len,
              "{\"ok\":true,\"data\":{\"dev\":\"%s\",\"removed\":\"%s\"}}",
              dev, before);
+    return 0;
+  }
+
+  if (strcmp(cmd, "tc.class") == 0) {
+    long minor = 0, rate_bps = 0;
+    if (ovr_arg_str(args_json, "dev", dev, sizeof(dev)) < 0 ||
+        !ovr_devname_valid(dev) ||
+        ovr_arg_i(args_json, "minor", &minor) < 0 ||
+        ovr_arg_i(args_json, "rate_bps", &rate_bps) < 0 ||
+        minor <= 0 || minor > 0xFFFF || rate_bps <= 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {dev, minor, rate_bps} "
+               "(invalid)\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    char rk[32] = {0};
+    ovr_tc_root_kind(dev, rk, sizeof(rk));
+    if (strcmp(rk, "htb") != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"root qdisc is %s, need htb\"}",
+               *rk ? rk : "none");
+      return 0;
+    }
+    int rc = ovr_tc_class_add(dev, (unsigned)minor, (uint32_t)rate_bps);
+    if (rc < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"tc class add: rc=%d\"}", rc);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "%s:class:1:%ld", dev, minor);
+    snprintf(undo, sizeof(undo), "tc.delclass:%s:%ld", dev, minor);
+    ovr_session_add(ctx, MUT_TC_CLASS, target, "none", undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"dev\":\"%s\",\"classid\":1,\"minor\":"
+             "%ld,\"rate_bps\":%ld}}",
+             dev, minor, rate_bps);
+    return 0;
+  }
+
+  if (strcmp(cmd, "tc.filter") == 0) {
+    char dst[32] = {0};
+    long minor = 0;
+    if (ovr_arg_str(args_json, "dev", dev, sizeof(dev)) < 0 ||
+        !ovr_devname_valid(dev) ||
+        ovr_arg_str(args_json, "dst", dst, sizeof(dst)) < 0 ||
+        ovr_arg_i(args_json, "minor", &minor) < 0 ||
+        minor <= 0 || minor > 0xFFFF) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {dev, dst, minor} "
+               "(invalid)\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    char rk[32] = {0};
+    ovr_tc_root_kind(dev, rk, sizeof(rk));
+    if (strcmp(rk, "htb") != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"root qdisc is %s, need htb\"}",
+               *rk ? rk : "none");
+      return 0;
+    }
+    int rc = ovr_tc_filter_add(dev, dst, (unsigned)minor);
+    if (rc < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"tc filter add: rc=%d\"}", rc);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    char before[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "%s:filter:u32:dst:%s:1:%ld", dev, dst,
+             minor);
+    snprintf(undo, sizeof(undo), "tc.delfilter:%s", dev);
+    ovr_tc_qdisc_show(dev, before, sizeof(before));
+    ovr_session_add(ctx, MUT_TC_FILTER, target, before, undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"dev\":\"%s\",\"dst\":\"%s\","
+             "\"classid\":1,\"minor\":%ld}}",
+             dev, dst, minor);
     return 0;
   }
 
