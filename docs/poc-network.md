@@ -267,3 +267,79 @@ Victim (laptop):
   throughput is smooth. Revisit with `burst`/`cburst`/`quantum` tuning
   in M3 if the htb watchdog deactivation turns out to matter.
 
+
+## M2 live recipe, session-engine driven (2026-12-03, evening)
+
+The manual M2 recipe is now owned by the session engine. Three new
+mutation types joined the tc ones, all with undo:
+
+- `net.route {dev, gw}` — `ip route add/replace default via <gw> dev <if>`
+  hand-rolled over RTNETLINK (iproute2 `iproute_modify()` wire format:
+  RTM_NEWROUTE + `rtmsg{family,table=main,proto=boot,scope=universe}`,
+  attrs `RTA_DST 0.0.0.0`/`RTA_GATEWAY`/`RTA_OIF`; add uses
+  `NLM_F_CREATE|REPLACE` so it is idempotent on a phone that already
+  carries the route from a manual recipe).
+- `net.nat {src}` — system `iptables -t nat -A/-D POSTROUTING -s <src>
+  -j MASQUERADE` (argv-only exec of netd's own binary; exit-1 on `-D`
+  means "rule absent" = clean undo end state). Native legacy wire
+  (SO_SET_REPLACE whole-table blob on an AF_INET raw socket) is the M3
+  target.
+- `net.neigh {dev, ip, mac}` — `ip neigh replace <ip> lladdr <mac> nud
+  permanent dev <if>` hand-rolled over RTNETLINK. **Wire gotcha:
+  `struct ndmsg` in the v6.6 UAPI is 12 bytes**
+  (`{u8 family; u8 pad; u16 pad; s32 ifindex; u16 state; u8 flags;
+  u8 type}`) — older memory of an 8-byte `{family,state,flags,ifindex}`
+  layout is pre-v6.6. NDA_DST + NDA_LLADDR attrs; undo = RTM_DELNEIGH
+  with NDA_DST only.
+
+**Verified end-to-end:** session `live5` with all six mutations
+(route + nat + neigh + htb root + class 2mbit + u32 dst-victim) applied
+through the engine, **2 MBit-class throttle: 3 MB in 12.98 s =
+231129 B/s ≈ 1.85 Mbit**, consecutive runs; relay ping 6/6 0% loss.
+`session.stop` then rolled back all six (route gone, MASQUERADE gone,
+pin → INCOMPLETE, root back to `mq 0: root`), and the download
+collapsed to 0B — the engine now owns the whole live state.
+
+### New root causes found in this session
+
+1. **AP power-save delivery: an idle phone STA gets client-to-client
+   frames slowly.** After a Wi-Fi re-association the phone's STA sits
+   in AP power-save; the router then buffers frames that the laptop
+   sends toward the phone and delivers them at a trickle (5–58 KB/s on
+   the relayed download, 50% loss on relayed pings). Differential proof:
+   the phone's *own* download from the internet is fast (928 KB/s,
+   7.4 Mbit) through the same STA; the laptop's `wpa_supplicant`
+   power-save is off; the AP proxy-answers ARP and even ICMP echo for
+   the phone's IP while the STA sleeps (a "ping 4/4" that does not
+   touch the phone — verified by the phone's wlan0 rx counter staying
+   flat while pings "succeed", and by `WifiScoreReport` bcnCnt
+   dropping from 32–62 to 3–4). **Fix: GARP keepalive at 200 ms**
+   (`arp_spoof -k 200`) — the spoofer's continuous TX keeps the AP's
+   client entry in the "awake" state and delivery returns to full
+   speed (214 KB/s → 231 KB/s, 1.72 → 1.85 Mbit, 0% relay-ping loss).
+   The original 2 s cadence (M1) predates the re-association; after a
+   fresh association it is not enough. M3: make the keepalive an
+   explicit session element, and revisit a proper AP-PS disable.
+2. **Netd wipes `main`-table routes and neigh pins on every Wi-Fi
+   re-association; tc objects survive.** After `svc wifi disable/enable`
+   the session engine still *believes* it owns the route/nat/neigh
+   mutations while the kernel no longer has them (state divergence).
+   The tc tree (htb root + class + filter) re-associates intact.
+   M3: re-assert mutations on interface up events, or make the daemon
+   detect the divergence on `session.status`.
+3. **First-connect ARP race.** Without the pin, the phone's entry for
+   the victim is FAILED/INCOMPLETE; the laptop runs `arp_ignore=8`
+   (silent to who-has), so the phone's own who-has(victim) never gets
+   an answer and the first TCP connect after a quiet period dies in
+   the ARP queue (SYN arrives at the phone — visible on the capture —
+   SYN-ACK never leaves). Re-pinning via adb breaks the deadlock.
+   **Chicken-and-egg at `session.stop`:** stop undoes the pin as part
+   of the session, which makes the CLI itself unreachable until the
+   pin is re-established out-of-band. The pin should either stay
+   outside the session (permanent demo state) or stop should leave it
+   until the CLI asks.
+4. **Radio rate stickiness after re-association.** The first
+   `svc wifi disable/enable` cycle left the link at Rx 6 Mbps /
+   Tx 648 Mbps with ~30% TX retries; a second cycle restored
+   Rx 576–1200 Mbps. Transient, but worth a "verify link speed,
+   cycle once more" step in the bring-up recipe.

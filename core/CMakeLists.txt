@@ -8,6 +8,8 @@ add_executable(overseerd
   core/main.c
   core/session.c
   core/netlink_tc.c
+  core/netlink_route.c
+  core/iptc_nat.c
   core/net.c
 )
 target_compile_options(overseerd PRIVATE -Wall -Wextra)

@@ -24,6 +24,8 @@ typedef enum {
   MUT_ARP_TASK,
   MUT_LINK_STATE,
   MUT_PROP,
+  MUT_ROUTE,
+  MUT_NAT,
 } mut_kind_t;
 
 typedef struct {
@@ -98,5 +100,25 @@ int ovr_tc_class_add(const char *dev, unsigned minor, uint32_t rate_bps);
 int ovr_tc_class_del(const char *dev, unsigned minor);
 int ovr_tc_filter_add(const char *dev, const char *dst_ip, unsigned minor);
 int ovr_tc_filter_del(const char *dev);
+
+/* IPv4 default route in the MAIN table (RTM_NEWROUTE/RTM_DELROUTE;
+ * Android policy routing leaves main without a default — see
+ * docs/poc-network.md M2 live). 0 ok, negative errno otherwise
+ * (route_del: -ENOENT if not present). */
+int ovr_route_add_default(const char *dev, const char *gw_ip);
+int ovr_route_del_default(const char *dev, const char *gw_ip);
+
+/* Neighbour pin `ip neigh replace <ip> lladdr <mac> nud permanent dev
+ * <if>` (RTM_NEWNEIGH/RTM_DELNEIGH). Needed on the through-phone path:
+ * the victim runs arp_ignore=8 (silent to who-has), so the phone must
+ * hold a PERMANENT entry or return traffic queues in ARP. */
+int ovr_neigh_pin(const char *dev, const char *ip, const char *mac);
+int ovr_neigh_unpin(const char *dev, const char *ip);
+
+/* nat POSTROUTING MASQUERADE -s <src> via the system iptables binary.
+ * add: 0 = added, 1 = already present, -1 error, -ENOENT no iptables.
+ * del: 0 = deleted, -ENOENT = absent, -1 error. */
+int ovr_nat_masq_add(const char *src_ip);
+int ovr_nat_masq_del(const char *src_ip);
 
 #endif /* OVERSEER_H */

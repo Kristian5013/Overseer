@@ -11,6 +11,7 @@
 
 #include "overseer.h"
 
+#include <errno.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +64,38 @@ static int net_undo(overseer_ctx_t *ctx, const char *undo_cmd)
     snprintf(dev, sizeof(dev), "%s", undo_cmd + 13);
     rc = ovr_tc_filter_del(dev);
     return rc == 0 ? 0 : -1;
+  }
+  if (strncmp(undo_cmd, "route.del:", 10) == 0) {
+    /* "route.del:<dev>:<gw>" — dev has no colon (validated charset). */
+    const char *rest = undo_cmd + 10;
+    const char *colon = strchr(rest, ':');
+    if (!colon)
+      return -2;
+    size_t l = (size_t)(colon - rest);
+    if (l == 0 || l >= sizeof(dev))
+      return -2;
+    memcpy(dev, rest, l);
+    dev[l] = 0;
+    rc = ovr_route_del_default(dev, colon + 1);
+    return rc == 0 || rc == -ENOENT ? 0 : -1;
+  }
+  if (strncmp(undo_cmd, "nat.del:", 8) == 0) {
+    rc = ovr_nat_masq_del(undo_cmd + 8);
+    return rc == 0 || rc == -ENOENT ? 0 : -1;
+  }
+  if (strncmp(undo_cmd, "neigh.del:", 10) == 0) {
+    /* "neigh.del:<dev>:<ip>" — dev has no colon (validated charset). */
+    const char *rest = undo_cmd + 10;
+    const char *colon = strchr(rest, ':');
+    if (!colon)
+      return -2;
+    size_t l = (size_t)(colon - rest);
+    if (l == 0 || l >= sizeof(dev))
+      return -2;
+    memcpy(dev, rest, l);
+    dev[l] = 0;
+    rc = ovr_neigh_unpin(dev, colon + 1);
+    return rc == 0 || rc == -ENOENT ? 0 : -1;
   }
   if (strncmp(undo_cmd, "tc.add:", 7) == 0) {
     const char *rest = undo_cmd + 7;
@@ -239,6 +272,101 @@ static int net_dispatch(overseer_ctx_t *ctx, const char *cmd,
              "{\"ok\":true,\"data\":{\"dev\":\"%s\",\"dst\":\"%s\","
              "\"classid\":1,\"minor\":%ld}}",
              dev, dst, minor);
+    return 0;
+  }
+
+  if (strcmp(cmd, "route") == 0) {
+    char gw[32] = {0};
+    if (ovr_arg_str(args_json, "dev", dev, sizeof(dev)) < 0 ||
+        !ovr_devname_valid(dev) ||
+        ovr_arg_str(args_json, "gw", gw, sizeof(gw)) < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {dev, gw} (invalid)\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    int rc = ovr_route_add_default(dev, gw);
+    if (rc < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"route add: rc=%d\"}", rc);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "%s:route:default:via:%s", dev, gw);
+    snprintf(undo, sizeof(undo), "route.del:%s:%s", dev, gw);
+    ovr_session_add(ctx, MUT_ROUTE, target, "none", undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"dev\":\"%s\",\"gw\":\"%s\",\"table\":"
+             "\"main\"}}",
+             dev, gw);
+    return 0;
+  }
+
+  if (strcmp(cmd, "nat") == 0) {
+    char src[32] = {0};
+    if (ovr_arg_str(args_json, "src", src, sizeof(src)) < 0) {
+      snprintf(out, out_len, "{\"ok\":false,\"error\":\"args: {src}\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    int rc = ovr_nat_masq_add(src);
+    if (rc < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"nat masq add: rc=%d\"}", rc);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "nat:POSTROUTING:MASQUERADE:%s", src);
+    snprintf(undo, sizeof(undo), "nat.del:%s", src);
+    ovr_session_add(ctx, MUT_NAT, target, "none", undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"chain\":\"POSTROUTING\",\"src\":"
+             "\"%s\",\"target\":\"MASQUERADE\",\"already_present\":%s}}",
+             src, rc == 1 ? "true" : "false");
+    return 0;
+  }
+
+  if (strcmp(cmd, "neigh") == 0) {
+    char ip[32] = {0};
+    char mac[32] = {0};
+    if (ovr_arg_str(args_json, "dev", dev, sizeof(dev)) < 0 ||
+        !ovr_devname_valid(dev) ||
+        ovr_arg_str(args_json, "ip", ip, sizeof(ip)) < 0 ||
+        ovr_arg_str(args_json, "mac", mac, sizeof(mac)) < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {dev, ip, mac} (invalid)\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    int rc = ovr_neigh_pin(dev, ip, mac);
+    if (rc < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"neigh pin: rc=%d\"}", rc);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "%s:neigh:%s:%s", dev, ip, mac);
+    snprintf(undo, sizeof(undo), "neigh.del:%s:%s", dev, ip);
+    ovr_session_add(ctx, MUT_ARP_TASK, target, "none", undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"dev\":\"%s\",\"ip\":\"%s\",\"mac\":"
+             "\"%s\",\"state\":\"PERMANENT\"}}",
+             dev, ip, mac);
     return 0;
   }
 

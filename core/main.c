@@ -240,11 +240,22 @@ static void serve_forever(void)
         continue;
       break;
     }
+    /* Idle client: bounded I/O on the accepted fd so a stalled peer
+     * (partial line without newline) cannot pin the single-threaded
+     * loop and hold accept() hostage (M2 live incident). */
+    struct timeval ctv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
     for (;;) {
       if (g_stop)
         break;
       ssize_t n = read(c, line, sizeof(line) - 1);
-      if (n <= 0)
+      if (n < 0) {
+        if (errno == EINTR)
+          continue;
+        break; /* EAGAIN = idle timeout, or a real error */
+      }
+      if (n == 0)
         break;
       line[n] = 0;
       if (dispatch_line(&g_ctx, line, resp, sizeof(resp)) < 0)
