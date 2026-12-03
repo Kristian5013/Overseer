@@ -5,13 +5,17 @@
  *
  * Build (host):   cc -std=c23 -Wall -Wextra -O2 core/main.c core/session.c
  *                 core/netlink_tc.c core/net.c -o build/overseerd
- * Usage:          build/overseerd [--socket PATH] [--version]
+ * Usage:          build/overseerd [--socket PATH] [--tcp host:port] [--version]
+ *                 --socket @name binds an abstract unix socket (for
+ *                 `adb forward localabstract:`).
  */
 #define _GNU_SOURCE
 
 #include "overseer.h"
 
 #include <errno.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +31,7 @@
 typedef struct {
   char path[SOCKET_PATH_MAX];
   int listen_fd;
+  int is_tcp;
 } server_t;
 
 static server_t g_server;
@@ -147,26 +152,69 @@ static int dispatch_line(overseer_ctx_t *ctx, const char *line, char *resp,
 
 /* ---- socket server ---- */
 
-static int server_start(const char *path)
+static int server_start_unix(const char *path)
 {
   strncpy(g_server.path, path, sizeof(g_server.path) - 1);
-  unlink(path);
+  if (path[0] != '@')
+    unlink(path);
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0)
     return -1;
   struct sockaddr_un a;
   memset(&a, 0, sizeof(a));
   a.sun_family = AF_UNIX;
-  strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
+  if (path[0] == '@') { /* abstract namespace */
+    a.sun_path[0] = 0;
+    strncpy(a.sun_path + 1, path + 1, sizeof(a.sun_path) - 2);
+  } else {
+    strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
+  }
   if (bind(fd, (void *)&a, sizeof(a)) < 0 || listen(fd, 4) < 0) {
     close(fd);
     return -1;
   }
-  fchmod(fd, 0660);
+  fchmod(fd, 0666); /* adb forward (adbd=shell uid) must be able to connect */
   struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   g_server.listen_fd = fd;
   return 0;
+}
+
+static int server_start_tcp(const char *host, int port)
+{
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return -1;
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, host, &a.sin_addr) != 1) {
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+  }
+  if (bind(fd, (void *)&a, sizeof(a)) < 0 || listen(fd, 4) < 0) {
+    close(fd);
+    return -1;
+  }
+  g_server.listen_fd = fd;
+  g_server.is_tcp = 1;
+  snprintf(g_server.path, sizeof(g_server.path), "tcp:%s:%d",
+           host, port);
+  return 0;
+}
+
+static int server_start(const char *spec)
+{
+  if (strncmp(spec, "tcp:", 4) == 0) {
+    char host[128] = {0};
+    int port = 0;
+    if (sscanf(spec + 4, "%127[^:]:%d", host, &port) != 2)
+      return -1;
+    return server_start_tcp(host, port);
+  }
+  return server_start_unix(spec);
 }
 
 static void serve_forever(void)
@@ -177,11 +225,12 @@ static void serve_forever(void)
   for (;;) {
     if (g_stop)
       break;
-    struct sockaddr_un ca;
+    struct sockaddr_storage ca;
     socklen_t cl = sizeof(ca);
     int c = accept(g_server.listen_fd, (void *)&ca, &cl);
     if (c < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED)
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED ||
+          errno == EINTR)
         continue;
       break;
     }
@@ -207,7 +256,8 @@ static void server_stop(void)
 {
   if (g_server.listen_fd >= 0)
     close(g_server.listen_fd);
-  unlink(g_server.path);
+  if (!g_server.is_tcp && g_server.path[0] && g_server.path[0] != '@')
+    unlink(g_server.path);
 }
 
 int main(int argc, char **argv)
