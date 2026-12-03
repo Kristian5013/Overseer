@@ -185,3 +185,85 @@ Restore performed after the M2 host-CI commit (`ab7fc8b`):
   entries — `ip neigh del` them explicitly.**
 - Router: re-confirmed victim → router MAC on its next probe cycle.
 
+## M2 live throttle through the phone (2026-12-03, continuation)
+
+End state: **stable 1.88 Mbit on the victim through `class 1:a htb rate 2mbit`**
+(3 MB downloads in 12.7 s, three consecutive runs, zero stalls; class
+`overlimits` non-zero but no visible impact; retransmission ratio
+CF→phone vs phone→victim = **1.000**, was ~24× before the fixes below).
+
+### Root causes found (in order of impact)
+
+1. **Android policy routing: the main table has no default route.**
+   `ip route` on the phone shows only `192.0.0.0/27` (LTE) and
+   `192.168.45.0/24` (Wi-Fi) in `main`; the real default lives in
+   dedicated tables (`table wlan0: default via 192.168.45.1`), selected by
+   per-UID fwmark rules. Forwarded packets carry no mark, hit rule
+   `10500: from all iif wlan0 lookup main` → main → **no default** →
+   `32000: unreachable` → kernel answers the victim with
+   **ICMP type 3 code 0 (net-unreachable)** → every connect() dies with
+   EHOSTUNREACH. Fix: `ip route add default via <gw> dev wlan0` in main.
+   (netd sometimes puts a default in main itself; when it disappears the
+   whole PoC breaks silently — session engine must add/undo this route.)
+2. **AP ARP oscillation on the victim IP.** The SK AP (modem-router)
+   learns the victim IP from three sources at once: the victim's own
+   frames (smac=victim), the phone's forwarded frames (smac=phone), and
+   the spoofer's GARP. Its ARP entry for the victim IP flips between the
+   two MACs; replies addressed to the victim IP are intermittently sent to
+   the wrong MAC (or dropped) — observed as ping loss windows that heal
+   and re-break on a ~2–5 s cadence, and as the earlier "bursty download".
+   Fix: **MASQUERADE the victim's outbound flow at the phone**
+   (`iptables -t nat -A POSTROUTING -s <victim> -j MASQUERADE`). The AP
+   then sees only the phone's own stable lease (.98); return traffic is
+   de-NATted by the phone's conntrack and handed to the victim. The AP's
+   victim-IP ARP table becomes irrelevant. (NAT rules are evaluated once
+   per connection; established packets ride the conntrack cache — the
+   iptables counter is ~1–2 per flow, not per packet.)
+3. **htb pacing mechanics (v6.6 source, s_htb.c + sch_api.c):** the htb
+   token refill runs on the qdisc watchdog, an **hrtimer** scheduled by
+   `qdisc_watchdog_schedule_ns`. If the qdisc is deactivated
+   (`__QDISC_STATE_DEACTIVATED`, set when the driver's TX queue goes
+   idle), `qdisc_watchdog_schedule_range_ns` **returns without arming the
+   hrtimer** — the backlog is then only served on the next enqueue. With a
+   Wi-Fi driver that drops its busy-ref quickly after each burst this
+   yields "burst then pause" micro-pacing; harmless now that the path is
+   stable, but a candidate for the M3 quantum/burst tuning if fine-grained
+   pacing needs to be tighter. `direct_packets_stat`/`direct_qlen`
+   counters on the htb root track non-classified traffic (phone's own
+   mDNS etc.), not the victim flow.
+
+### Live recipe (what the session must install)
+
+Phone (all as root):
+1. `sysctl -w net.ipv4.ip_forward=1`
+2. `iptables -A FORWARD -s <victim> -j ACCEPT`
+   `iptables -A FORWARD -d <victim> -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`
+3. `ip route add default via <gw> dev wlan0` (main table — undo: `del`)
+4. `iptables -t nat -A POSTROUTING -s <victim> -j MASQUERADE` (undo: delete)
+5. PERMANENT neigh pins: `<victim> → victim-mac`, `<gw> → gw-mac`
+   (`ip neigh replace ... nud permanent`)
+6. htb root + `class 1:<minor> rate <rate>` + u32 `dst <victim>` → class
+   (session engine: `net.tc.add`/`net.class.add`/`net.filter.add`)
+7. `arp_spoof <if> <gw> -k 2000 -t <victim>` (GARP keepalive; the slower
+   2 s cadence measurably reduces AP load vs 500 ms)
+
+Victim (laptop):
+8. `sysctl net.ipv4.conf.<if>.arp_ignore=8` (silence the victim's ARP
+   replies so the router adopts the phone MAC — see M1 findings above)
+9. `ip neigh replace <gw> lladdr <phone-mac> nud permanent` (root;
+   keeps the victim's gateway pinned even when GARP cadence gaps out)
+
+### Open questions
+
+- **Spoofer who-has counter stays 0** while tcpdump on the same interface
+  sees the victim's who-has(gw) probes: the spoofer's
+  `SOCK_RAW`/`ETH_P_ARP` socket reliably receives its own GARP traffic and
+  the router's who-has, but never the victim's unicast who-has(gw).
+  Not blocking (the victim's gateway entry is held by GARP keepalives +
+  the PERMANENT pin, so probes are rare and answered by GARP broadcast),
+  but a second AF_PACKET socket test suggests the loss is in the kernel
+  delivery path, not the app. Worth one more look in M3.
+- `class overlimits` (11k in a 10 s window) is cosmetically high;
+  throughput is smooth. Revisit with `burst`/`cburst`/`quantum` tuning
+  in M3 if the htb watchdog deactivation turns out to matter.
+

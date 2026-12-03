@@ -220,16 +220,20 @@ int ovr_tc_qdisc_del_root(const char *dev)
   return rc;
 }
 
-/* Walk one RTM_NEWQDISC dump message; returns 1 and sets kind/handle if
- * the entry is a root (parent == TC_H_ROOT). Netlink fields arrive in
- * host byte order. */
-static int parse_qdisc_entry(struct nlmsghdr *in, const char **kind,
-                             unsigned *handle)
+/* Walk one RTM_NEWQDISC dump message; returns 1 and sets kind/handle/
+ * parent for any entry of that device. Netlink fields arrive in host
+ * byte order. ifi != 0: only accept entries for that device —
+ * GETQDISC dumps return ALL devices' qdiscs (kernels up to at least
+ * v6.6 do not filter tcm_ifindex server-side; iproute2 filters
+ * client-side). */
+static int parse_qdisc_entry(struct nlmsghdr *in, unsigned ifi,
+                             const char **kind, unsigned *handle,
+                             unsigned *parent)
 {
   if (in->nlmsg_type != RTM_NEWQDISC)
     return 0;
   struct tcmsg *rt = (struct tcmsg *)NLMSG_DATA(in);
-  if (rt->tcm_parent != 0xFFFFFFFF)
+  if (ifi && rt->tcm_ifindex != (int)ifi)
     return 0;
   int alen = (int)(in->nlmsg_len - NLMSG_HDRLEN - sizeof(struct tcmsg));
   const char *k = "unknown";
@@ -240,6 +244,8 @@ static int parse_qdisc_entry(struct nlmsghdr *in, const char **kind,
   }
   *kind = k;
   *handle = rt->tcm_handle;
+  if (parent)
+    *parent = rt->tcm_parent;
   return 1;
 }
 
@@ -286,8 +292,9 @@ int ovr_tc_root_kind(const char *dev, char *out, size_t len)
       if (in->nlmsg_type == NLMSG_ERROR)
         break;
       const char *kind = 0;
-      unsigned handle = 0;
-      if (parse_qdisc_entry(in, &kind, &handle) && !found) {
+      unsigned handle = 0, parent = 0;
+      if (parse_qdisc_entry(in, ifi, &kind, &handle, &parent) &&
+          parent == 0xFFFFFFFF && !found) {
         strncpy(out, kind, len - 1);
         out[len - 1] = 0;
         found = 1;
@@ -297,6 +304,8 @@ int ovr_tc_root_kind(const char *dev, char *out, size_t len)
       break;
   }
   close(fd);
+  if (!found)
+    strcpy(out, "noqueue"); /* kernel noop_qdisc placeholder state */
   return found;
 }
 
@@ -345,8 +354,8 @@ int ovr_tc_qdisc_show(const char *dev, char *buf, size_t len)
       if (in->nlmsg_type == NLMSG_ERROR)
         break;
       const char *kind = 0;
-      unsigned handle = 0;
-      if (!parse_qdisc_entry(in, &kind, &handle))
+      unsigned handle = 0, parent = 0;
+      if (!parse_qdisc_entry(in, ifi, &kind, &handle, &parent))
         continue;
       if (off + 64 >= len)
         break;

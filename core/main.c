@@ -198,6 +198,8 @@ static int server_start_tcp(const char *host, int port)
     close(fd);
     return -1;
   }
+  struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   g_server.listen_fd = fd;
   g_server.is_tcp = 1;
   snprintf(g_server.path, sizeof(g_server.path), "tcp:%s:%d",
@@ -229,8 +231,12 @@ static void serve_forever(void)
     socklen_t cl = sizeof(ca);
     int c = accept(g_server.listen_fd, (void *)&ca, &cl);
     if (c < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED ||
-          errno == EINTR)
+      if (errno == EINTR) {
+        if (g_stop)
+          break;
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED)
         continue;
       break;
     }
