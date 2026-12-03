@@ -1,12 +1,13 @@
-/* overseerd — Overseer core daemon (M0 skeleton).
+/* overseerd — Overseer core daemon (M2).
  *
- * Single control plane: unix-socket IPC + module registry + clean shutdown.
- * M1 adds the net module (netlink/tc/nft + ARP spoof task).
+ * Single control plane: unix-socket IPC + module registry + session engine
+ * (auto-restore) + net module (TC ops over netlink).
  *
- * Build (host):   cc -std=c23 -Wall -Wextra -O2 core/main.c -o build/overseerd
+ * Build (host):   cc -std=c23 -Wall -Wextra -O2 core/main.c core/session.c
+ *                 core/netlink_tc.c core/net.c -o build/overseerd
  * Usage:          build/overseerd [--socket PATH] [--version]
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "overseer.h"
 
@@ -30,18 +31,16 @@ typedef struct {
 
 static server_t g_server;
 static volatile sig_atomic_t g_stop = 0;
+static overseer_ctx_t g_ctx;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
-/* ---- module registry ---- */
-
-static const overseer_module_t *g_modules[OVERSEER_MAX_MODULES];
-static int g_nmodules = 0;
+/* ---- module registry (lives in the shared ctx) ---- */
 
 static void module_register(const overseer_module_t *m)
 {
-  if (g_nmodules < OVERSEER_MAX_MODULES)
-    g_modules[g_nmodules++] = m;
+  if (g_ctx.nmodules < OVERSEER_MAX_MODULES)
+    g_ctx.modules[g_ctx.nmodules++] = m;
 }
 
 /* ---- builtin "core" module ---- */
@@ -52,39 +51,63 @@ static int core_shutdown(overseer_ctx_t *ctx) { (void)ctx; return 0; }
 static int core_dispatch(overseer_ctx_t *ctx, const char *cmd,
                          const char *args_json, char *out, size_t out_len)
 {
-  (void)ctx; (void)args_json;
   if (strcmp(cmd, "status") == 0) {
     snprintf(out, out_len,
-             "{\"ok\":true,\"version\":\"" OVERSEER_VERSION "\","
-             "\"modules\":" /* filled below */);
-    size_t off = (size_t)strlen(out);
-    off += (size_t)snprintf(out + off, out_len - off, "[");
-    for (int i = 0; i < g_nmodules; i++)
+             "{\"ok\":true,\"version\":\"" OVERSEER_VERSION "\",\"modules\":[");
+    size_t off = strlen(out);
+    for (int i = 0; i < ctx->nmodules; i++)
       off += (size_t)snprintf(out + off, out_len - off,
-                              "%s\"%s\"", i ? "," : "", g_modules[i]->name);
-    off += (size_t)snprintf(out + off, out_len - off, "]}");
+                              "%s\"%s\"", i ? "," : "",
+                              ctx->modules[i]->name);
+    snprintf(out + off, out_len - off, "]}");
     return 0;
   }
   if (strcmp(cmd, "ping") == 0) {
     snprintf(out, out_len, "{\"ok\":true,\"pong\":true}");
     return 0;
   }
+  if (strcmp(cmd, "session.start") == 0) {
+    char name[OVERSEER_NAME_MAX] = {0};
+    ovr_arg_str(args_json, "name", name, sizeof(name));
+    if (ovr_session_start(ctx, name) < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"session start failed \"\n"
+               "(missing name or session already active)\"}");
+      return 0;
+    }
+    snprintf(out, out_len, "{\"ok\":true,\"data\":{\"session\":\"%s\"}}", name);
+    return 0;
+  }
+  if (strcmp(cmd, "session.stop") == 0) {
+    char report[OVERSEER_LINE_MAX] = {0};
+    int rc = ovr_session_stop(ctx, report, sizeof(report));
+    snprintf(out, out_len,
+             "{\"ok\":%s,\"data\":%s}", rc == 0 ? "true" : "false", report);
+    return 0;
+  }
+  if (strcmp(cmd, "session.status") == 0) {
+    ovr_session_status(ctx, out, out_len);
+    return 0;
+  }
   snprintf(out, out_len, "{\"ok\":false,\"error\":\"unknown cmd: %s\"}", cmd);
   return 0;
 }
 
+extern const overseer_module_t net_module;
+
 static const overseer_module_t core_module = {
-  .name = "core",
-  .init = core_init,
-  .shutdown = core_shutdown,
-  .dispatch = core_dispatch,
+    .name = "core",
+    .init = core_init,
+    .shutdown = core_shutdown,
+    .dispatch = core_dispatch,
 };
 
-/* ---- IPC: JSON lines, M0 single-field parser ---- */
+/* ---- IPC: JSON lines, minimal cmd extraction ---- */
 
-static int dispatch_line(const char *line, char *resp, size_t resp_len)
+static int dispatch_line(overseer_ctx_t *ctx, const char *line, char *resp,
+                         size_t resp_len)
 {
-  /* M0: find "cmd":"<name>" — no full JSON parser yet (M2). */
+  /* M2: find "cmd":"<name>" — no full JSON parser yet. */
   const char *p = strstr(line, "\"cmd\"");
   char cmd[64] = {0};
   if (p) {
@@ -108,18 +131,18 @@ static int dispatch_line(const char *line, char *resp, size_t resp_len)
     snprintf(resp, resp_len, "{\"ok\":false,\"error\":\"missing cmd\"}");
     return 0;
   }
-  for (int i = 0; i < g_nmodules; i++) {
-    size_t n = strlen(g_modules[i]->name);
-    if (strncmp(cmd, g_modules[i]->name, n) == 0 &&
+  for (int i = 0; i < ctx->nmodules; i++) {
+    size_t n = strlen(ctx->modules[i]->name);
+    if (strncmp(cmd, ctx->modules[i]->name, n) == 0 &&
         (cmd[n] == '.' || cmd[n] == '\0')) {
       const char *sub = cmd + n;
       if (*sub == '.')
         sub++;
-      if (g_modules[i]->dispatch)
-        return g_modules[i]->dispatch(NULL, sub, line, resp, resp_len);
+      if (ctx->modules[i]->dispatch)
+        return ctx->modules[i]->dispatch(ctx, sub, line, resp, resp_len);
     }
   }
-  return core_dispatch(NULL, cmd, line, resp, resp_len);
+  return core_dispatch(ctx, cmd, line, resp, resp_len);
 }
 
 /* ---- socket server ---- */
@@ -150,7 +173,7 @@ static void serve_forever(void)
 {
   char line[OVERSEER_LINE_MAX];
   char resp[OVERSEER_LINE_MAX];
-  char outp[OVERSEER_LINE_MAX];
+  char outp[OVERSEER_LINE_MAX + 2];
   for (;;) {
     if (g_stop)
       break;
@@ -168,8 +191,8 @@ static void serve_forever(void)
       ssize_t n = read(c, line, sizeof(line) - 1);
       if (n <= 0)
         break;
-      line[n] = '\0';
-      if (dispatch_line(line, resp, sizeof(resp)) < 0)
+      line[n] = 0;
+      if (dispatch_line(&g_ctx, line, resp, sizeof(resp)) < 0)
         snprintf(resp, sizeof(resp),
                  "{\"ok\":false,\"error\":\"dispatch failed\"}");
       size_t len = snprintf(outp, sizeof(outp), "%s\n", resp);
@@ -204,24 +227,33 @@ int main(int argc, char **argv)
   signal(SIGPIPE, SIG_IGN);
 
   module_register(&core_module);
-  for (int m = 0; m < g_nmodules; m++)
-    if (g_modules[m]->init)
-      g_modules[m]->init(NULL);
+  module_register(&net_module);
+  for (int m = 0; m < g_ctx.nmodules; m++)
+    if (g_ctx.modules[m]->init)
+      g_ctx.modules[m]->init(&g_ctx);
 
   if (server_start(sock) < 0) {
     fprintf(stderr, "overseerd: bind %s failed: %s\n", sock, strerror(errno));
     return 1;
   }
   printf("overseerd " OVERSEER_VERSION " listening on %s (%d modules)\n",
-         sock, g_nmodules);
+         sock, g_ctx.nmodules);
   fflush(stdout);
 
   serve_forever();
   server_stop();
 
-  for (int m = g_nmodules - 1; m >= 0; m--)
-    if (g_modules[m]->shutdown)
-      g_modules[m]->shutdown(NULL);
-  printf("overseerd: clean shutdown (restore: none pending)\n");
+  /* auto-restore: an active session at exit means we never got
+   * session.stop (panic / app death) — roll back before shutdown. */
+  if (g_ctx.session.active) {
+    char report[OVERSEER_LINE_MAX] = {0};
+    ovr_session_stop(&g_ctx, report, sizeof(report));
+    printf("overseerd: auto-restore on exit: %s\n", report);
+  }
+
+  for (int m = g_ctx.nmodules - 1; m >= 0; m--)
+    if (g_ctx.modules[m]->shutdown)
+      g_ctx.modules[m]->shutdown(&g_ctx);
+  printf("overseerd: clean shutdown\n");
   return 0;
 }

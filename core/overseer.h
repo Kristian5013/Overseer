@@ -1,23 +1,92 @@
-/* Overseer core — module API (M0 skeleton). */
+/* Overseer core — module API (M2). */
 #ifndef OVERSEER_H
 #define OVERSEER_H
 
 #include <stddef.h>
 
-#define OVERSEER_VERSION "0.0.1-m0"
+#define OVERSEER_VERSION "0.1.0-m2"
 #define OVERSEER_MAX_MODULES 8
 #define OVERSEER_LINE_MAX 4096
 
-/* M1+: carries engine state (sessions, before-snapshots, locks). */
+/* ---- session engine (spec section 5) ---- */
+
+#define OVERSEER_NAME_MAX 64
+#define OVERSEER_MAX_MUTATIONS 32
+#define OVERSEER_TARGET_MAX 128
+#define OVERSEER_SNAP_MAX 512
+
+typedef enum {
+  MUT_TC_QDISC = 1,
+  MUT_TC_CLASS,
+  MUT_TC_FILTER,
+  MUT_NFT_RULE,
+  MUT_ARP_TASK,
+  MUT_LINK_STATE,
+  MUT_PROP,
+} mut_kind_t;
+
+typedef struct {
+  mut_kind_t kind;
+  char target[OVERSEER_TARGET_MAX]; /* e.g. "wlan0:root:qdisc:htb" */
+  char before[OVERSEER_SNAP_MAX];   /* kernel state before the mutation */
+  char undo[OVERSEER_SNAP_MAX];     /* internal undo cmd, "tc.del:<dev>" */
+  int undone;
+  int undo_failed;
+} mutation_t;
+
+typedef struct {
+  char name[OVERSEER_NAME_MAX];
+  mutation_t muts[OVERSEER_MAX_MUTATIONS];
+  int n;
+  int active;
+} session_t;
+
 typedef struct overseer_ctx overseer_ctx_t;
 
 typedef struct {
   const char *name; /* "core", "net", "wifi", "bt", "cell", "sys" */
   int (*init)(overseer_ctx_t *ctx);
   int (*shutdown)(overseer_ctx_t *ctx);
-  /* cmd = "<domain>.<sub>" without the domain prefix; args_json = raw line. */
+  /* cmd = "<sub>" after the module prefix; args_json = raw line. */
   int (*dispatch)(overseer_ctx_t *ctx, const char *cmd,
                   const char *args_json, char *out, size_t out_len);
+  /* Internal undo dispatch: 0 = ok, -1 = failed, -2 = not my command. */
+  int (*undo)(overseer_ctx_t *ctx, const char *undo_cmd);
 } overseer_module_t;
+
+struct overseer_ctx {
+  session_t session;
+  const overseer_module_t *modules[OVERSEER_MAX_MODULES];
+  int nmodules;
+};
+
+/* session engine (core/session.c). All return 0 on success, -1 on error. */
+int ovr_session_start(overseer_ctx_t *ctx, const char *name);
+int ovr_session_add(overseer_ctx_t *ctx, mut_kind_t kind, const char *target,
+                    const char *before, const char *undo_cmd);
+/* Stop: dispatch each undo in reverse order via the module registry. */
+int ovr_session_stop(overseer_ctx_t *ctx, char *report, size_t len);
+int ovr_session_status(overseer_ctx_t *ctx, char *out, size_t len);
+
+/* minimal JSON arg extraction (M2 — string/number, no nesting) */
+int ovr_arg_str(const char *json, const char *key, char *out, size_t len);
+int ovr_arg_i(const char *json, const char *key, long *out);
+
+/* netlink TC ops (core/netlink_tc.c).
+ *
+ * Root-qdisc model (kernel, net/sched/sch_api.c): the default root
+ * qdisc has handle 0 and CANNOT be deleted ("Cannot delete qdisc with
+ * handle of zero"); it can only be replaced by grafting a new root.
+ * Deleting a non-zero root re-installs the kernel default. So session
+ * qdiscs use handle 1: (0x00010000): add = replace root with 1:<kind>,
+ * undo = delete 1: (kernel re-installs the default root, handle 0). */
+int ovr_tc_qdisc_add_root(const char *dev, const char *kind);
+int ovr_tc_qdisc_del_root(const char *dev);
+/* Root-qdisc kind ("noqueue"/"pfifo_fast"/...), "" if none. */
+int ovr_tc_root_kind(const char *dev, char *out, size_t len);
+/* dump: one "<handle major>:<parent> <kind>" line per qdisc on dev. */
+int ovr_tc_qdisc_show(const char *dev, char *buf, size_t len);
+/* [a-z0-9._-@], 1..15 chars — safe to embed in netlink/tc strings. */
+int ovr_devname_valid(const char *d);
 
 #endif /* OVERSEER_H */

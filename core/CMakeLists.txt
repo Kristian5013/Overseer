@@ -4,7 +4,12 @@ project(overseer C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-add_executable(overseerd core/main.c)
+add_executable(overseerd
+  core/main.c
+  core/session.c
+  core/netlink_tc.c
+  core/net.c
+)
 target_compile_options(overseerd PRIVATE -Wall -Wextra)
 
-# M1+: libmnl + libnftnl (MIT); NDK toolchain for arm64-android builds.
+# M2+: libmnl + libnftnl (MIT); NDK toolchain for arm64-android builds.
