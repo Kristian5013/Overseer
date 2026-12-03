@@ -108,3 +108,76 @@ SIGTERM to `overseerd`: `tc qdisc del`, nft flush, stop the spoof task. Verify:
   type's high byte = flags). Hand-rolled parsers that read it the `nlattr`
   way (`type, flags, len`) produce garbage attribute names. Use the kernel
   macros (`RTA_OK`, `RTA_NEXT`, `RTA_PAYLOAD`, `RTA_DATA`).
+
+## Live M1 results (2026-12-03, S25 Ultra + ROG Strix SCAR 18 victim)
+
+End-to-end demo completed: gateway hijack via phone + HTB throttle, measured
+throughput on victim 80 Mbit (wired baseline) / ~39 Mbit (Wi-Fi direct) →
+**1.5 Mbit through the phone** with `class 1:10 htb rate 2mbit`
+(3.2 MB in class counter, 3053 overlimits; iptables FORWARD counters moved).
+
+### What actually works (verified)
+
+- GARP keepalive (`tpa==spa`, `tha==sha`) flips the victim's gateway entry:
+  `ip neigh show <gw>` → phone MAC `REACHABLE`. Kernel accepts it as GARP
+  (`arp_is_garp` → `NEIGH_UPDATE_F_OVERRIDE`), even while the entry is
+  REACHABLE; LOCKTIME (1 s) does not block GARP.
+- The victim's egress (`.1 → phone MAC`) and the return path (router →
+  victim IP → phone MAC) both transit the phone: phone `ip_forward=1` +
+  FORWARD rules (`-s <victim> -j ACCEPT`, `-d <victim> -m conntrack
+  --ctstate RELATED,ESTABLISHED -j ACCEPT`), no NAT. ICMP redirects from the
+  phone are cosmetic (kernel `send_redirects`); disabled with
+  `net.ipv4.conf.wlan0.send_redirects=0`.
+- HTB throttle on phone egress matches the forwarded download
+  (`match ip dst <victim>`) — without NAT the victim IP is the destination,
+  not the source.
+
+### Findings / gotchas
+
+- **arm64 struct padding silently corrupts ARP frames.** `uint32_t spa`
+  after `uint8_t sha[6]` gains 2 pad bytes under
+  `aarch64-linux-android` clang → 30-byte frame, kernel sees shifted IPs
+  (`0.0.192.168`-style garbage), `tip != sip` → not GARP → ignored.
+  Fix: `#pragma pack(push, 1)` + `_Static_assert(sizeof == 28)`. Rule for
+  all wire-format structs in this codebase.
+- **AP loopback:** the home AP (SK modem, `38:f4:5e:13:d9:4x`) loops client
+  ARP broadcasts back to the sender. GARP keepalives therefore create local
+  entries in the sender's own cache (harmless with PERMANENT pins, but
+  poison risk: the phone once learned `<victim> → its own MAC` and its own
+  internet broke until PERMANENT entries were pinned on both sides).
+- **Router ARP pinning + probe cadence:** the router continuously re-probes
+  both clients (`who-has <victim>` / `who-has <phone>` ~ every 4 s, visible
+  as `REQ .1→.142 sha=38:f4` broadcasts) and re-confirms its own
+  IP→MAC table from the *first* reply it receives. A responding victim
+  always wins the re-resolution race; GARP alone loses it.
+  **Working recipe:** silence the victim's replies
+  (`sysctl net.ipv4.conf.<if>.arp_ignore=8` — mode 8 = "do not reply" on
+  current kernels; modes 4–7 are reserved/no-op, 5 is NOT "never reply"
+  anymore) + spoofer answers the router's probes → router adopts the phone
+  MAC for the victim IP. Restore: `arp_ignore=0`.
+- **Android AF_PACKET RX:** `SOCK_DGRAM` bound to `ETH_P_ARP` intermittently
+  delivers nothing; `SOCK_RAW` + `ETH_P_ALL` (filter ethertype in
+  userspace) is reliable. The spoofer's `SOCK_RAW`/`ETH_P_ARP` socket works
+  (recv with `SO_RCVTIMEO` 20 ms) but a capture companion tool should use
+  the RAW/ALL pattern.
+- **`/proc/net/arp` flags:** REACHABLE prints `0x2`, PERMANENT prints `0x6`
+  — match `flags & 2` (ATF_COM), not `flags == 2`.
+- **Dual-NIC victim:** the ROG laptop has a wired `enp130s0` (metric 100)
+  that shadows the Wi-Fi default route (metric 600). Any throughput test
+  must bind the route (`curl --interface wlp129s0f0`) or it silently uses
+  the cable and the whole PoC looks broken (phone rx delta = 0).
+- **`su -c` + `nohup`:** `nohup <bin> & echo ok` inside `sh -c` intermittently
+  drops the argument ("nohup: Needs 1 argument"); run a pushed script file
+  instead. `pkill -f <name>` from an `su -c sh -c` line matches the shell's
+  own command line — use `pkill -x`.
+
+### Demo state left behind (restore checklist)
+
+- Laptop: `net.ipv4.conf.wlp129s0f0.arp_ignore` = 8 (restore 0),
+  `192.168.45.1 → c2:b3:99:d4:e3:10 PERMANENT` (restore: drop + who-has,
+  or reboot Wi-Fi).
+- Phone: `ip_forward=1`, FORWARD[1..2], htb root/class/filter on `wlan0`,
+  PERMANENT neigh pins for `.1` and the victim IP, `arp_spoof` keepalive
+  process.
+- Router: victim IP → phone MAC in its own table (re-confirms on next probe
+  cycle once the victim answers again).
