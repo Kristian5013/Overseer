@@ -171,13 +171,17 @@ throughput on victim 80 Mbit (wired baseline) / ~39 Mbit (Wi-Fi direct) →
   instead. `pkill -f <name>` from an `su -c sh -c` line matches the shell's
   own command line — use `pkill -x`.
 
-### Demo state left behind (restore checklist)
+### Demo state (restored 2026-12-03)
 
-- Laptop: `net.ipv4.conf.wlp129s0f0.arp_ignore` = 8 (restore 0),
-  `192.168.45.1 → c2:b3:99:d4:e3:10 PERMANENT` (restore: drop + who-has,
-  or reboot Wi-Fi).
-- Phone: `ip_forward=1`, FORWARD[1..2], htb root/class/filter on `wlan0`,
-  PERMANENT neigh pins for `.1` and the victim IP, `arp_spoof` keepalive
-  process.
-- Router: victim IP → phone MAC in its own table (re-confirms on next probe
-  cycle once the victim answers again).
+Restore performed after the M2 host-CI commit (`ab7fc8b`):
+
+- Laptop: `arp_ignore` back to 0; `.1` re-pinned to the router's real MAC
+  (`ip neigh del` + `ip neigh replace ... nud reachable` — `neigh change`
+  on a PERMANENT entry keeps the PERMANENT flag).
+- Phone: `arp_spoof` killed; FORWARD flushed; htb root removed (kernel
+  re-installed the default `mq` root — on a multiqueue device the
+  default is `mq`, not `noqueue`); `ip_forward=0`; PERMANENT pins
+  `.1`/`.142` removed. **`ip neigh flush` does NOT remove PERMANENT
+  entries — `ip neigh del` them explicitly.**
+- Router: re-confirmed victim → router MAC on its next probe cycle.
+
