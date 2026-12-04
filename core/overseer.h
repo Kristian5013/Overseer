@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define OVERSEER_VERSION "0.1.0-m2"
+#define OVERSEER_VERSION "0.2.0-m3"
 #define OVERSEER_MAX_MODULES 8
 #define OVERSEER_LINE_MAX 4096
 
@@ -120,5 +120,71 @@ int ovr_neigh_unpin(const char *dev, const char *ip);
  * del: 0 = deleted, -ENOENT = absent, -1 error. */
 int ovr_nat_masq_add(const char *src_ip);
 int ovr_nat_masq_del(const char *src_ip);
+
+/* wifi module (M3a): nl80211 read path (status / scan / stations /
+ * survey). All wire values verified against v6.6 uapi + net/wireless/
+ * nl80211.c — see netlink_wifi.c. */
+typedef struct {
+  char mac[32];
+  int32_t signal_mbm;    /* last PPDU, mBm; -1 = n/a */
+  int32_t signal_avg_mbm;
+  int32_t tx_rate_mbps;  /* -1 = n/a */
+  int32_t rx_rate_mbps;
+  uint64_t tx_bytes;
+  uint64_t rx_bytes;
+  uint32_t tx_packets;
+  uint32_t rx_packets;
+  uint32_t connected_time_s;
+  uint32_t beacon_loss;
+} ovr_wifi_station_info_t;
+
+typedef struct {
+  char bssid[32];
+  char ssid[33];
+  uint32_t freq_mhz;
+  int32_t signal_mbm; /* -1 = n/a */
+  uint32_t seen_ms;
+  uint16_t beacon_interval_ms;
+  uint16_t capability;
+} ovr_wifi_scan_bss_t;
+
+typedef struct {
+  uint32_t freq_mhz;
+  uint64_t time_ms;
+  uint64_t busy_ms;
+  uint64_t rx_ms;
+  uint64_t tx_ms;
+  uint64_t scan_ms;
+  uint32_t in_use;
+  int32_t noise_mbm;
+} ovr_wifi_survey_t;
+
+typedef struct {
+  uint8_t iftype; /* nl80211_iftype: 2=station, 3=ap */
+  uint32_t wiphy_idx;
+  char ssid[33]; /* associated/own SSID, may be empty */
+  char bssid[32]; /* AP BSSID in station mode, may be empty */
+  uint32_t freq_mhz;
+  uint32_t tx_power_mbm;
+  int32_t signal_mbm;
+  int32_t signal_avg_mbm;
+  int32_t tx_rate_mbps;
+  int32_t rx_rate_mbps;
+  uint64_t tx_bytes;
+  uint64_t rx_bytes;
+  uint32_t tx_packets;
+  uint32_t rx_packets;
+  uint32_t connected_time_s;
+  uint32_t beacon_loss;
+} ovr_wifi_status_t;
+
+int ovr_wifi_status(const char *dev, ovr_wifi_status_t *st);
+int ovr_wifi_station_info(const char *dev, ovr_wifi_station_info_t *s);
+int ovr_wifi_station_dump(const char *dev, ovr_wifi_station_info_t *out, int n,
+                          int *count);
+int ovr_wifi_scan_trigger(const char *dev);
+int ovr_wifi_scan_results(const char *dev, ovr_wifi_scan_bss_t *out, int n,
+                          int *count);
+int ovr_wifi_survey(const char *dev, ovr_wifi_survey_t *out, int n, int *count);
 
 #endif /* OVERSEER_H */

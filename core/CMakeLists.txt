@@ -11,6 +11,8 @@ add_executable(overseerd
   core/netlink_route.c
   core/iptc_nat.c
   core/net.c
+  core/netlink_wifi.c
+  core/wifi.c
 )
 target_compile_options(overseerd PRIVATE -Wall -Wextra)
 
