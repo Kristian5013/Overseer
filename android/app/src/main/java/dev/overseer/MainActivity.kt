@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -39,10 +42,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * Overseer — the root-toolkit UI. Bottom-nav shell over the daemon:
- * Status (daemon version + modules), Domains (live wifi/bt/cell/net state),
- * Sessions (apply/restore control). All screens talk to overseerd through
- * [DaemonClient].
+ * Overseer — the root-toolkit UI, domain-centric (mirrors the domains
+ * table). Bottom nav: Dashboard (daemon status) + one screen per domain
+ * (Net/Wifi/Bt/Cell/Sys, each with reads + controls) + Sessions
+ * (apply/restore). Everything talks to overseerd through [DaemonClient].
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -63,23 +66,38 @@ private fun OverseerApp() {
             NavigationBar {
                 NavigationBarItem(
                     selected = tab == 0, onClick = { tab = 0 },
-                    icon = { Icon(Icons.Default.Info, contentDescription = "Status") },
-                    label = { Text("Status") },
+                    icon = { Icon(Icons.Default.Dashboard, contentDescription = "Dashboard") },
+                    label = { Text("Dash") },
                 )
                 NavigationBarItem(
                     selected = tab == 1, onClick = { tab = 1 },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Domains") },
-                    label = { Text("Domains") },
+                    icon = { Icon(Icons.Default.Hub, contentDescription = "Net") },
+                    label = { Text("Net") },
                 )
                 NavigationBarItem(
                     selected = tab == 2, onClick = { tab = 2 },
-                    icon = { Icon(Icons.Default.List, contentDescription = "Sessions") },
-                    label = { Text("Sessions") },
+                    icon = { Icon(Icons.Default.Wifi, contentDescription = "WiFi") },
+                    label = { Text("WiFi") },
                 )
                 NavigationBarItem(
                     selected = tab == 3, onClick = { tab = 3 },
-                    icon = { Icon(Icons.Default.Build, contentDescription = "Controls") },
-                    label = { Text("Controls") },
+                    icon = { Icon(Icons.Default.Bluetooth, contentDescription = "BT") },
+                    label = { Text("BT") },
+                )
+                NavigationBarItem(
+                    selected = tab == 4, onClick = { tab = 4 },
+                    icon = { Icon(Icons.Default.SignalCellularAlt, contentDescription = "Cell") },
+                    label = { Text("Cell") },
+                )
+                NavigationBarItem(
+                    selected = tab == 5, onClick = { tab = 5 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Sys") },
+                    label = { Text("Sys") },
+                )
+                NavigationBarItem(
+                    selected = tab == 6, onClick = { tab = 6 },
+                    icon = { Icon(Icons.Default.List, contentDescription = "Sessions") },
+                    label = { Text("Sess") },
                 )
             }
         },
@@ -87,14 +105,18 @@ private fun OverseerApp() {
         Box(Modifier.padding(padding)) {
             when (tab) {
                 0 -> StatusScreen()
-                1 -> DomainsScreen()
-                2 -> SessionsScreen()
-                else -> ControlsScreen()
+                1 -> NetScreen()
+                2 -> WifiScreen()
+                3 -> BtScreen()
+                4 -> CellScreen()
+                5 -> SysScreen()
+                else -> SessionsScreen()
             }
         }
     }
 }
 
+/** Dashboard: live daemon status (version + registered modules). */
 @Composable
 private fun StatusScreen() {
     var version by remember { mutableStateOf<String?>(null) }
@@ -124,10 +146,7 @@ private fun StatusScreen() {
     LaunchedEffect(Unit) { load() }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp)
-            .verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
     ) {
         Text("Overseer", style = MaterialTheme.typography.headlineMedium)
         Text("live daemon status", style = MaterialTheme.typography.bodyMedium)
@@ -137,12 +156,10 @@ private fun StatusScreen() {
             Spacer(Modifier.height(12.dp))
         }
         version?.let {
-            Text("daemon version: $it",
-                style = MaterialTheme.typography.titleMedium)
+            Text("daemon version: $it", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
         }
-        Text("modules (${modules.size}):",
-            style = MaterialTheme.typography.titleSmall)
+        Text("modules (${modules.size}):", style = MaterialTheme.typography.titleSmall)
         modules.forEach { m -> Text("  • $m") }
         Spacer(Modifier.height(24.dp))
         Button(onClick = { load() }) { Text("Refresh") }
