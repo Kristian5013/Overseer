@@ -27,14 +27,18 @@
 
 static const char *DS_PATHS[] = {"/system/bin/dumpsys", "/system/xbin/dumpsys",
                                  "/bin/dumpsys", "/usr/bin/dumpsys", NULL};
+static const char *CMD_PATHS[] = {"/system/bin/cmd", "/system/xbin/cmd",
+                                  "/bin/cmd", "/usr/bin/cmd", NULL};
 
 static char g_ds[CELL_CAP];
 
 /* fork + pipe(STDOUT) + execv over a path list; capture the first
  * out_len-1 bytes of stdout, drain (discard) the rest; waitpid. Returns
  * the exit code (0 ok) or a negative errno. (bt.c's bt_run, duplicated so
- * each module stays self-contained.) */
-static int cell_run(char **argv, char *out, size_t out_len) {
+ * each module stays self-contained.) `paths` selects the binary (DS_PATHS
+ * for dumpsys reads, CMD_PATHS for cmd phone control). */
+static int cell_run(const char **paths, char **argv, char *out,
+                    size_t out_len) {
   int pipefd[2];
   pid_t pid;
   int status;
@@ -53,8 +57,8 @@ static int cell_run(char **argv, char *out, size_t out_len) {
     close(pipefd[0]);
     dup2(pipefd[1], STDOUT_FILENO);
     close(pipefd[1]);
-    for (int i = 0; DS_PATHS[i]; i++)
-      execv(DS_PATHS[i], argv);
+    for (int i = 0; paths[i]; i++)
+      execv(paths[i], argv);
     _exit(127);
   }
   close(pipefd[1]);
@@ -149,6 +153,73 @@ static size_t jesc(const char *s, char *out, size_t out_len) {
   }
   out[o] = 0;
   return o;
+}
+
+/* ---- M5b control helpers (cmd phone) ---- */
+
+/* Run `cmd phone <sub...>` capturing stdout; returns the exit code
+ * (0 = the command succeeded / printed "completed"). */
+static int cell_cmd_out(char **sub, char *out, size_t out_len) {
+  char *argv[8];
+  argv[0] = "cmd";
+  argv[1] = "phone";
+  int n = 2;
+  for (int i = 0; sub[i] && n < 6; i++)
+    argv[n++] = sub[i];
+  argv[n] = NULL;
+  return cell_run(CMD_PATHS, argv, out, out_len);
+}
+
+/* The allowed-network-types bitmask layout, DECODED live on S25 Ultra:
+ * `set-allowed-network-types-for-users` takes a 20-char 0/1 string parsed
+ * base-2 (Long.parseLong(s,2)); index i maps to the RAT below (index 0 =
+ * NR … index 19 = GPRS). The LTE bit (index 7) covers LTE and LTE_CA
+ * together. `-s 0` (slot) is required or the set resolves subId -1 and
+ * fails. */
+struct nt_bit {
+  const char *name;
+  int idx;
+};
+static const struct nt_bit NT_BITS[] = {
+    {"NR", 0},             {"IWLAN", 2},        {"TD_SCDMA", 3},
+    {"GSM", 4},            {"HSPA+", 5},        {"CDMA - eHRPD", 6},
+    {"LTE", 7},            {"LTE_CA", 7},       {"CDMA - EvDo rev. B", 8},
+    {"iDEN", 9},           {"HSPA", 10},        {"HSUPA", 11},
+    {"HSDPA", 12},         {"CDMA - 1xRTT", 13}, {"CDMA - EvDo rev. A", 14},
+    {"CDMA - EvDo rev. 0", 15}, {"CDMA", 16},   {"UMTS", 17},
+    {"EDGE", 18},          {"GPRS", 19},
+};
+#define NT_N ((int)(sizeof(NT_BITS) / sizeof(NT_BITS[0])))
+
+/* Pipe-separated RAT names (the `get-allowed-network-types-for-users`
+ * output) -> a 20-char 0/1 mask string. Unknown names are skipped. Used
+ * to capture the prior mask for the session undo. */
+static void names_to_binary(const char *names, char *out) {
+  for (int i = 0; i < 20; i++)
+    out[i] = '0';
+  out[20] = 0;
+  const char *p = names;
+  while (*p) {
+    const char *s = p;
+    while (*p && *p != '|')
+      p++;
+    size_t n = (size_t)(p - s);
+    if (*p == '|')
+      p++;
+    while (n && (*s == ' ' || *s == '\t' || *s == '\r')) {
+      s++;
+      n--;
+    }
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r'))
+      n--;
+    for (int b = 0; b < NT_N; b++) {
+      if ((int)strlen(NT_BITS[b].name) == (int)n &&
+          strncmp(NT_BITS[b].name, s, n) == 0) {
+        out[NT_BITS[b].idx] = '1';
+        break;
+      }
+    }
+  }
 }
 
 /* ---- commands ---- */
@@ -262,7 +333,7 @@ static int cell_cells(char *out, size_t out_len) {
 static int cell_sim(char *out, size_t out_len) {
   char *argv[] = {"dumpsys", "isub", NULL};
   char isub[8192];
-  int rc = cell_run(argv, isub, sizeof isub);
+  int rc = cell_run(DS_PATHS, argv, isub, sizeof isub);
   if (rc != 0) {
     snprintf(out, out_len,
              "{\"ok\":false,\"error\":\"dumpsys isub rc=%d\"}", rc);
@@ -288,12 +359,10 @@ static int cell_sim(char *out, size_t out_len) {
 
 static int cell_dispatch(overseer_ctx_t *ctx, const char *cmd,
                          const char *args_json, char *out, size_t out_len) {
-  (void)ctx;
-  (void)args_json;
   if (strcmp(cmd, "status") == 0 || strcmp(cmd, "signal") == 0 ||
       strcmp(cmd, "cells") == 0) {
     char *argv[] = {"dumpsys", "telephony.registry", NULL};
-    int rc = cell_run(argv, g_ds, sizeof g_ds);
+    int rc = cell_run(DS_PATHS, argv, g_ds, sizeof g_ds);
     if (rc != 0) {
       snprintf(out, out_len,
                "{\"ok\":false,\"error\":\"dumpsys rc=%d\"}", rc);
@@ -307,9 +376,135 @@ static int cell_dispatch(overseer_ctx_t *ctx, const char *cmd,
   }
   if (strcmp(cmd, "sim") == 0)
     return cell_sim(out, out_len);
+
+  /* M5b: force RAT (allowed network types). Session-gated; the undo
+   * restores the prior mask (read via get-names -> binary). */
+  if (strcmp(cmd, "network-types") == 0) {
+    char mask[32] = {0};
+    if (ovr_arg_str(args_json, "mask", mask, sizeof mask) < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {mask: \\\"<0/1 string>\\\"}\"}");
+      return 0;
+    }
+    int valid = mask[0] != 0;
+    for (const char *m = mask; *m; m++)
+      if (*m != '0' && *m != '1')
+        valid = 0;
+    if (!valid) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"mask must be a 0/1 binary string\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    char *sub_get[] = {"get-allowed-network-types-for-users", "-s", "0", NULL};
+    char names[256] = {0};
+    cell_cmd_out(sub_get, names, sizeof names);
+    char *nl = strchr(names, '\n');
+    if (nl)
+      *nl = 0;
+    char prior[24];
+    names_to_binary(names, prior);
+    char *sub_set[] = {"set-allowed-network-types-for-users", "-s", "0",
+                       mask, NULL};
+    char buf[256] = {0};
+    int rc = cell_cmd_out(sub_set, buf, sizeof buf);
+    if (rc != 0) {
+      char *bnl = strchr(buf, '\n');
+      if (bnl)
+        *bnl = 0;
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"set network-types rc=%d: %s\"}",
+               rc, buf);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char before[OVERSEER_SNAP_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "cell:network-types");
+    snprintf(before, sizeof(before), "mask=%s", prior);
+    snprintf(undo, sizeof(undo), "network-types:%s", prior);
+    ovr_session_add(ctx, MUT_CELL, target, before, undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"mask\":\"%s\",\"prior\":\"%s\"}}",
+             mask, prior);
+    return 0;
+  }
+
+  /* M5b: modem restart (direct action; may be permission-gated). */
+  if (strcmp(cmd, "modem") == 0) {
+    char action[16] = {0};
+    if (ovr_arg_str(args_json, "action", action, sizeof action) < 0 ||
+        strcmp(action, "restart") != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {action: \\\"restart\\\"}\"}");
+      return 0;
+    }
+    char *sub[] = {"restart-modem", NULL};
+    char buf[256] = {0};
+    int rc = cell_cmd_out(sub, buf, sizeof buf);
+    char *nl = strchr(buf, '\n');
+    if (nl)
+      *nl = 0;
+    snprintf(out, out_len,
+             "{\"ok\":%s,\"data\":{\"modem\":\"restart\",\"rc\":%d,"
+             "\"result\":\"%s\"}}",
+             rc == 0 ? "true" : "false", rc, buf);
+    return 0;
+  }
+
+  /* M5b: IMS (VoLTE) on/off (direct action). */
+  if (strcmp(cmd, "ims") == 0) {
+    char state[16] = {0};
+    if (ovr_arg_str(args_json, "state", state, sizeof state) < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {state: \\\"on\\\"|\\\"off\\\"}\"}");
+      return 0;
+    }
+    int on = strcmp(state, "on") == 0;
+    if (!on && strcmp(state, "off") != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"state must be on|off\"}");
+      return 0;
+    }
+    char *sub[3];
+    sub[0] = "ims";
+    sub[1] = on ? "enable" : "disable";
+    sub[2] = NULL;
+    char buf[256] = {0};
+    int rc = cell_cmd_out(sub, buf, sizeof buf);
+    char *nl = strchr(buf, '\n');
+    if (nl)
+      *nl = 0;
+    snprintf(out, out_len,
+             "{\"ok\":%s,\"data\":{\"ims\":\"%s\",\"rc\":%d}}",
+             rc == 0 ? "true" : "false", on ? "on" : "off", rc);
+    return 0;
+  }
+
   snprintf(out, out_len,
            "{\"ok\":false,\"error\":\"unknown cell cmd: %s\"}", cmd);
   return 0;
+}
+
+/* Session undo: restore the allowed network types. 0 ok, -1 fail, -2
+ * not mine. */
+static int cell_undo(overseer_ctx_t *ctx, const char *undo_cmd) {
+  (void)ctx;
+  if (strncmp(undo_cmd, "network-types:", 14) == 0) {
+    char *sub[5];
+    sub[0] = "set-allowed-network-types-for-users";
+    sub[1] = "-s";
+    sub[2] = "0";
+    sub[3] = (char *)(undo_cmd + 14);
+    sub[4] = NULL;
+    char buf[256];
+    return cell_cmd_out(sub, buf, sizeof buf) == 0 ? 0 : -1;
+  }
+  return -2;
 }
 
 static int cell_init(overseer_ctx_t *ctx) {
@@ -327,5 +522,5 @@ const overseer_module_t cell_module = {
     .init = cell_init,
     .shutdown = cell_shutdown,
     .dispatch = cell_dispatch,
-    .undo = NULL, /* M5b adds network-type / modem undo */
+    .undo = cell_undo, /* M5b: network-type restore */
 };

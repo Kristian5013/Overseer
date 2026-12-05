@@ -57,15 +57,28 @@ last-known-state block.
 - **Operator** = `mOperatorAlphaLong=` up to `,` (`SKTelecom`); mcc/mnc
   from the first `CellIdentityLte` in the registration infos (`450`/`05`).
 
-## Limits / M5b
+## M5b — control (`cmd phone`)
 
-- **M5b (control)**: `cmd phone set-allowed-network-types-for-users` (force
-  RAT: the current set is
-  `GPRS|EDGE|UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|GSM|LTE_CA|NR`),
-  `restart-modem`, `ims enable/disable` — session-gated mutations + undo,
-  mirroring M4b's adapter control.
+- **`cell.network-types {mask}`** — force RAT via
+  `cmd phone set-allowed-network-types-for-users -s 0 <mask>`. The mask is
+  a **20-char 0/1 binary string** parsed base-2 (`Long.parseLong(s,2)`);
+  `-s 0` (slot) is required or the set resolves subId −1 and fails.
+  Session-gated (MUT_CELL): the prior mask is read via `get-…` (names) →
+  converted to binary, and the undo re-sets it. The bit layout was decoded
+  live: index 0 = NR, 4 = GSM, 5 = HSPA+, **7 = LTE (covers LTE_CA)**,
+  10 = HSPA, 11 = HSUPA, 12 = HSDPA, 17 = UMTS, 18 = EDGE, 19 = GPRS.
+  LTE-only = `00000001000000000000`; the full SK set =
+  `10001101001110000111`.
+- **`cell.modem {action: "restart"}`** — `cmd phone restart-modem`; a
+  direct action (not session-gated). On this phone it returns **Permission
+  denied** (rc 255) — the daemon reports it honestly.
+- **`cell.ims {state}`** — `cmd phone ims enable|disable`; direct action,
+  rc 0 (silent success; `dumpsys ims` exposes no readable state here).
+
+## Limits
+
 - **Raw QMI/diag** (`/dev/smd11`) is the deeper modem layer — HAL-bound,
-  like bt's GATT/relay half; not exposed to a userspace C daemon here.
-- Host has no `dumpsys` → cell commands return `dumpsys rc=127` there; the
-  module is phone-oriented. `09_cell.sh` is the phone-driven regression
-  (20/20).
+  like bt's GATT/relay half; not exposed to a userspace C daemon.
+- Host has no `dumpsys`/`cmd phone` → cell commands return `rc=127` there;
+  the module is phone-oriented. `09_cell.sh` is the phone-driven regression
+  (32/32).

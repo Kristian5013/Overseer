@@ -67,6 +67,47 @@ has '"active_modems"' "$r" && ok "cell.sim: active_modems" || bad "cell.sim: act
 has '"default_sub"' "$r" && ok "cell.sim: default_sub" || bad "cell.sim: default_sub"
 has '"iccid_slot0"' "$r" && ok "cell.sim: iccid" || bad "cell.sim: iccid"
 
+# ---- M5b: network-types force-RAT (cmd phone set-allowed-network-types) ----
+# The mask is a 20-char 0/1 binary string parsed base-2; `-s 0` (slot) is
+# required. LTE-only = bit7. The session undo restores the prior mask.
+$CLI '{"cmd":"session.start","args":{"name":"t-cell-nt"}}' >/dev/null
+r=$($CLI '{"cmd":"cell.network-types","args":{"mask":"00000001000000000000"}}')
+has '"ok":true' "$r" && ok "cell.network-types LTE: ok" ||
+  bad "cell.network-types LTE: ok"
+has '"prior"' "$r" && ok "cell.network-types: prior captured" ||
+  bad "cell.network-types: prior"
+sleep 1
+r=$($CLI '{"cmd":"cell.status","args":{}}')
+has '"rat_voice"' "$r" && ok "cell alive after force-RAT" ||
+  bad "cell alive after force"
+r=$($CLI '{"cmd":"session.stop","args":{}}')
+has '"failures":0' "$r" && ok "cell.network-types undo: 0 failures" ||
+  bad "cell.network-types undo"
+sleep 1
+
+# error branches
+$CLI '{"cmd":"session.start","args":{"name":"t-cell-err"}}' >/dev/null
+r=$($CLI '{"cmd":"cell.network-types","args":{}}')
+has 'mask' "$r" && ok "cell.network-types no-mask: error" || bad "no-mask"
+r=$($CLI '{"cmd":"cell.network-types","args":{"mask":"xyz"}}')
+has '0/1' "$r" && ok "cell.network-types bad-mask: error" || bad "bad-mask"
+r=$($CLI '{"cmd":"cell.modem","args":{"action":"nope"}}')
+has 'restart' "$r" && ok "cell.modem bad-action: error" || bad "modem bad-action"
+r=$($CLI '{"cmd":"cell.ims","args":{"state":"mid"}}')
+has 'on|off' "$r" && ok "cell.ims bad-state: error" || bad "ims bad-state"
+$CLI '{"cmd":"session.stop","args":{}}' >/dev/null
+r=$($CLI '{"cmd":"cell.network-types","args":{"mask":"00000001000000000000"}}')
+has 'no active session' "$r" && ok "cell.network-types no-session: error" ||
+  bad "no-session"
+
+# modem restart + ims on/off (direct actions; report result honestly)
+r=$($CLI '{"cmd":"cell.modem","args":{"action":"restart"}}')
+has '"modem"' "$r" && ok "cell.modem restart: responds" || bad "cell.modem restart"
+r=$($CLI '{"cmd":"cell.ims","args":{"state":"off"}}')
+has '"ims"' "$r" && ok "cell.ims off: responds" || bad "cell.ims off"
+r=$($CLI '{"cmd":"cell.ims","args":{"state":"on"}}')
+has '"ims"' "$r" && ok "cell.ims on: responds" || bad "cell.ims on"
+
 # unknown cell cmd -> error, not a crash
 r=$($CLI '{"cmd":"cell.nope","args":{}}')
 has '"ok":false' "$r" && ok "cell.nope -> error" || bad "cell.nope -> error"
