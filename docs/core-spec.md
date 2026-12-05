@@ -41,7 +41,9 @@ sniffing is an external Ubertooth/Comet job).
    +-- bt:     dumpsys/cmd BluetoothManagerService (M4a reads + M4b adapter
    |           control; no hci dev on S25 Ultra: QTI HAL owns the chip, raw
    |           HCI dead; poc-bt.md)
-   +-- cell:   QMI + diag             (M5)
+   +-- cell:   dumpsys telephony/isub + cmd phone (M5a reads + M5b control;
+   |           modem radio-HAL-owned, no raw QMI/diag in userspace;
+   |           poc-cell.md)
    +-- state store: /data/adb/overseer/state (sessions, snapshots, logs)
    v
  kernel: nft, tc, veth, clsact, nl80211, (our LKM in M6)
