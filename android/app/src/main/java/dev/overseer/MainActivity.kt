@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
@@ -75,6 +76,11 @@ private fun OverseerApp() {
                     icon = { Icon(Icons.Default.List, contentDescription = "Sessions") },
                     label = { Text("Sessions") },
                 )
+                NavigationBarItem(
+                    selected = tab == 3, onClick = { tab = 3 },
+                    icon = { Icon(Icons.Default.Build, contentDescription = "Controls") },
+                    label = { Text("Controls") },
+                )
             }
         },
     ) { padding ->
@@ -82,7 +88,8 @@ private fun OverseerApp() {
             when (tab) {
                 0 -> StatusScreen()
                 1 -> DomainsScreen()
-                else -> SessionsScreen()
+                2 -> SessionsScreen()
+                else -> ControlsScreen()
             }
         }
     }
