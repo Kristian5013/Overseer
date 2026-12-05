@@ -1,6 +1,12 @@
 package dev.overseer
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -15,6 +21,20 @@ import kotlinx.serialization.json.jsonPrimitive
 fun SectionHeader(t: String) {
     Text(t, style = MaterialTheme.typography.titleMedium,
         modifier = Modifier.padding(top = 14.dp, bottom = 2.dp))
+}
+
+/** A Material3 Card section — the serious-UI building block for the domain
+ * tool panels (a titled card around reads/controls). */
+@Composable
+fun ToolCard(title: String, modifier: Modifier = Modifier,
+             content: @Composable ColumnScope.() -> Unit) {
+    Card(modifier = modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            content()
+        }
+    }
 }
 
 @Composable
