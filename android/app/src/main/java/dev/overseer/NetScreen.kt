@@ -29,7 +29,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-/** Net/ARP domain: qdisc state + tc root control (throttle), route/spoof. */
+/**
+ * Net/ARP domain — qdisc state, tc root control (throttle/shaper), and the
+ * one-tap gateway hijack (neigh pin + route + GARP arp_spoof).
+ */
 @Composable
 fun NetScreen() {
     var dev by remember { mutableStateOf("wlan0") }
@@ -62,14 +65,11 @@ fun NetScreen() {
     }
     fun spoof() {
         scope.launch {
-            // net.gateway needs an active session — start one (best-effort;
-            // harmless "already running" if a session is up), then hijack.
             withContext(Dispatchers.IO) {
                 DaemonClient.request("session.start", """{"name":"spoof"}""")
             }
             val r = withContext(Dispatchers.IO) {
-                DaemonClient.request("net.gateway",
-                    """{"dev":"$dev","gw":"$gw"}""")
+                DaemonClient.request("net.gateway", """{"dev":"$dev","gw":"$gw"}""")
             }
             r.onSuccess { result = it.toString(); error = null }
                 .onFailure { error = it.message }
@@ -78,7 +78,7 @@ fun NetScreen() {
     }
     LaunchedEffect(Unit) { load() }
 
-    Column(Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState())) {
+    Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState())) {
         Text("Net / ARP", style = MaterialTheme.typography.headlineMedium)
         Text("qdisc state, tc root control, gateway spoof",
             style = MaterialTheme.typography.bodyMedium)
@@ -88,35 +88,38 @@ fun NetScreen() {
 
         OutlinedTextField(value = dev, onValueChange = { dev = it },
             label = { Text("interface") }, singleLine = true)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
 
         status?.let { d ->
             val q = d["qdiscs"]?.jsonArray
-            SectionHeader("Qdiscs on $dev (${q?.size ?: 0})")
-            q?.take(6)?.forEach { jd ->
-                Text("  • ${jd.jsonPrimitive.content}",
-                    style = MaterialTheme.typography.bodySmall)
+            ToolCard("Qdiscs on $dev (${q?.size ?: 0})") {
+                q?.take(6)?.forEach { jd ->
+                    Text("  • ${jd.jsonPrimitive.content}",
+                        style = MaterialTheme.typography.bodySmall)
+                }
             }
         } ?: DashLine("Qdiscs")
 
-        SectionHeader("Gateway spoof")
-        OutlinedTextField(value = gw, onValueChange = { gw = it },
-            label = { Text("gateway IP") }, singleLine = true)
-        Spacer(Modifier.height(8.dp))
-        Button(onClick = { spoof() }) { Text("⚡ Gateway spoof") }
-        Text("one tap: neigh pin + default route + GARP arp_spoof — the " +
-            "router adopts the phone as gateway. session.stop undoes it.",
-            style = MaterialTheme.typography.bodySmall)
-
-        SectionHeader("Controls (session-gated)")
-        Row {
-            Button(onClick = { act("tc.add", """{"dev":"$dev","kind":"netem"}""") }) { Text("+ netem") }
-            Button(onClick = { act("tc.add", """{"dev":"$dev","kind":"tbf"}""") }) { Text("+ tbf") }
-            Button(onClick = { act("tc.del", """{"dev":"$dev"}""") }) { Text("- root") }
+        ToolCard("Gateway spoof") {
+            OutlinedTextField(value = gw, onValueChange = { gw = it },
+                label = { Text("gateway IP") }, singleLine = true)
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { spoof() }) { Text("⚡ Gateway spoof") }
+            Text("one tap: neigh pin + default route + GARP arp_spoof — the " +
+                "router adopts the phone as gateway. session.stop undoes it.",
+                style = MaterialTheme.typography.bodySmall)
         }
-        Spacer(Modifier.height(8.dp))
-        Text("tc root qdisc add/del; netem = throttle base, tbf = shaper.",
-            style = MaterialTheme.typography.bodySmall)
+
+        ToolCard("tc controls (session-gated)") {
+            Row {
+                Button(onClick = { act("tc.add", """{"dev":"$dev","kind":"netem"}""") }) { Text("+ netem") }
+                Button(onClick = { act("tc.add", """{"dev":"$dev","kind":"tbf"}""") }) { Text("+ tbf") }
+                Button(onClick = { act("tc.del", """{"dev":"$dev"}""") }) { Text("- root") }
+            }
+            Text("tc root qdisc add/del; netem = throttle base, tbf = shaper.",
+                style = MaterialTheme.typography.bodySmall)
+        }
+
         Spacer(Modifier.height(12.dp))
         Button(onClick = { load() }) { Text("Refresh") }
     }
