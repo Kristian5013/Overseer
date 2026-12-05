@@ -34,7 +34,6 @@ import kotlinx.serialization.json.jsonPrimitive
 fun NetScreen() {
     var dev by remember { mutableStateOf("wlan0") }
     var gw by remember { mutableStateOf("192.168.45.1") }
-    var mac by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<JsonObject?>(null) }
     var tcshow by remember { mutableStateOf<JsonObject?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -61,6 +60,22 @@ fun NetScreen() {
                 .onFailure { error = it.message }
         }
     }
+    fun spoof() {
+        scope.launch {
+            // net.gateway needs an active session — start one (best-effort;
+            // harmless "already running" if a session is up), then hijack.
+            withContext(Dispatchers.IO) {
+                DaemonClient.request("session.start", """{"name":"spoof"}""")
+            }
+            val r = withContext(Dispatchers.IO) {
+                DaemonClient.request("net.gateway",
+                    """{"dev":"$dev","gw":"$gw"}""")
+            }
+            r.onSuccess { result = it.toString(); error = null }
+                .onFailure { error = it.message }
+            load()
+        }
+    }
     LaunchedEffect(Unit) { load() }
 
     Column(Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState())) {
@@ -84,16 +99,13 @@ fun NetScreen() {
             }
         } ?: DashLine("Qdiscs")
 
-        SectionHeader("Gateway / ARP spoof")
+        SectionHeader("Gateway spoof")
         OutlinedTextField(value = gw, onValueChange = { gw = it },
             label = { Text("gateway IP") }, singleLine = true)
-        OutlinedTextField(value = mac, onValueChange = { mac = it },
-            label = { Text("phone MAC") }, singleLine = true)
-        Row {
-            Button(onClick = { act("net.route", """{"dev":"$dev","gw":"$gw"}""") }) { Text("route gw") }
-            Button(onClick = { act("net.neigh", """{"dev":"$dev","ip":"$gw","mac":"$mac"}""") }) { Text("ARP") }
-        }
-        Text("gateway hijack: route + ARP entry (session-gated).",
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = { spoof() }) { Text("⚡ Gateway spoof") }
+        Text("one tap: neigh pin + default route + GARP arp_spoof — the " +
+            "router adopts the phone as gateway. session.stop undoes it.",
             style = MaterialTheme.typography.bodySmall)
 
         SectionHeader("Controls (session-gated)")
