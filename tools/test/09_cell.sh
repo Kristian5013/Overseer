@@ -67,6 +67,11 @@ has '"active_modems"' "$r" && ok "cell.sim: active_modems" || bad "cell.sim: act
 has '"default_sub"' "$r" && ok "cell.sim: default_sub" || bad "cell.sim: default_sub"
 has '"iccid_slot0"' "$r" && ok "cell.sim: iccid" || bad "cell.sim: iccid"
 
+# cell.sms: the SMS inbox (OTP interception)
+r=$($CLI '{"cmd":"cell.sms","args":{}}')
+has '"messages"' "$r" && ok "cell.sms: messages array" || bad "cell.sms: messages"
+has '"count"' "$r" && ok "cell.sms: count" || bad "cell.sms: count"
+
 # ---- M5b: network-types force-RAT (cmd phone set-allowed-network-types) ----
 # The mask is a 20-char 0/1 binary string parsed base-2; `-s 0` (slot) is
 # required. LTE-only = bit7. The session undo restores the prior mask.

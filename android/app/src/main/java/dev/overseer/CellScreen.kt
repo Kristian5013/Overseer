@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 
 /** Cell domain: signal map, force RAT, mobile data, SIM. */
@@ -31,6 +32,7 @@ import kotlinx.serialization.json.jsonObject
 fun CellScreen() {
     var status by remember { mutableStateOf<JsonObject?>(null) }
     var signal by remember { mutableStateOf<JsonObject?>(null) }
+    var sms by remember { mutableStateOf<JsonObject?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -39,8 +41,10 @@ fun CellScreen() {
         scope.launch {
             val s = withContext(Dispatchers.IO) { DaemonClient.request("cell.status") }
             val g = withContext(Dispatchers.IO) { DaemonClient.request("cell.signal") }
+            val m = withContext(Dispatchers.IO) { DaemonClient.request("cell.sms") }
             status = s.getOrNull()?.get("data")?.jsonObject
             signal = g.getOrNull()?.get("data")?.jsonObject
+            sms = m.getOrNull()?.get("data")?.jsonObject
             error = if (status == null && signal == null) "daemon unreachable" else null
         }
     }
@@ -76,6 +80,18 @@ fun CellScreen() {
             KV("rsrq", d.s("rsrq"))
             KV("level", d.s("level"))
         } ?: DashLine("Signal")
+
+        sms?.let { d ->
+            val msgs = d["messages"]?.jsonArray
+            SectionHeader("SMS / OTP (${msgs?.size ?: 0})")
+            msgs?.take(6)?.forEach { c ->
+                val cs = c.jsonObject
+                Text("  • ${cs.s("address")}",
+                    style = MaterialTheme.typography.bodySmall)
+                Text("    ${cs.s("body")}",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        } ?: DashLine("SMS / OTP")
 
         SectionHeader("Force RAT")
         Row {

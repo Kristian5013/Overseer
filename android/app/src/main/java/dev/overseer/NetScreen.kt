@@ -33,6 +33,8 @@ import kotlinx.serialization.json.jsonPrimitive
 @Composable
 fun NetScreen() {
     var dev by remember { mutableStateOf("wlan0") }
+    var gw by remember { mutableStateOf("192.168.45.1") }
+    var mac by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<JsonObject?>(null) }
     var tcshow by remember { mutableStateOf<JsonObject?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -81,6 +83,18 @@ fun NetScreen() {
                     style = MaterialTheme.typography.bodySmall)
             }
         } ?: DashLine("Qdiscs")
+
+        SectionHeader("Gateway / ARP spoof")
+        OutlinedTextField(value = gw, onValueChange = { gw = it },
+            label = { Text("gateway IP") }, singleLine = true)
+        OutlinedTextField(value = mac, onValueChange = { mac = it },
+            label = { Text("phone MAC") }, singleLine = true)
+        Row {
+            Button(onClick = { act("net.route", """{"dev":"$dev","gw":"$gw"}""") }) { Text("route gw") }
+            Button(onClick = { act("net.neigh", """{"dev":"$dev","ip":"$gw","mac":"$mac"}""") }) { Text("ARP") }
+        }
+        Text("gateway hijack: route + ARP entry (session-gated).",
+            style = MaterialTheme.typography.bodySmall)
 
         SectionHeader("Controls (session-gated)")
         Row {

@@ -29,6 +29,8 @@ static const char *DS_PATHS[] = {"/system/bin/dumpsys", "/system/xbin/dumpsys",
                                  "/bin/dumpsys", "/usr/bin/dumpsys", NULL};
 static const char *CMD_PATHS[] = {"/system/bin/cmd", "/system/xbin/cmd",
                                   "/bin/cmd", "/usr/bin/cmd", NULL};
+static const char *CONTENT_PATHS[] = {"/system/bin/content", "/system/xbin/content",
+                                      "/bin/content", "/usr/bin/content", NULL};
 static const char *SVC_PATHS[] = {"/system/bin/svc", "/system/xbin/svc",
                                   "/bin/svc", "/usr/bin/svc", NULL};
 static const char *SETTINGS_PATHS[] = {"/system/bin/settings",
@@ -363,6 +365,79 @@ static int cell_sim(char *out, size_t out_len) {
 
 /* ---- module ---- */
 
+#define SMS_MAX 12
+#define SMS_BODY 96
+
+/* Clamp len to maxlen bytes, backing off to a UTF-8 char boundary so a
+ * multi-byte char is never cut in half (a dangling lead byte like 0xd0
+ * breaks the JSON's UTF-8 decode downstream). */
+static size_t utf8_clamp(const char *s, size_t len, size_t maxlen) {
+  if (len <= maxlen)
+    return len;
+  size_t bl = maxlen;
+  while (bl > 0 && ((unsigned char)s[bl] & 0xC0) == 0x80)
+    bl--;
+  return bl;
+}
+
+/* cell.sms: the SMS inbox via `content query` — for OTP interception.
+ * Parses "Row: N address=…, body=…" lines into {address, body}. */
+static int cell_sms(char *out, size_t out_len) {
+  char *argv[] = {"content", "query", "--uri", "content://sms/inbox",
+                  "--projection", "address,body", NULL};
+  static char buf[32768];
+  int rc = cell_run(CONTENT_PATHS, argv, buf, sizeof buf);
+  if (rc != 0) {
+    snprintf(out, out_len,
+             "{\"ok\":false,\"error\":\"content query rc=%d\"}", rc);
+    return 0;
+  }
+  char arr[3600];
+  size_t ao = 0;
+  arr[0] = 0;
+  int n = 0;
+  const char *p = buf;
+  while (n < SMS_MAX) {
+    const char *row = strstr(p, "Row: ");
+    if (!row)
+      break;
+    const char *nl = strchr(row, '\n');
+    size_t rl = nl ? (size_t)(nl - row) : strlen(row);
+    char line[640];
+    size_t cl = rl < sizeof(line) - 1 ? rl : sizeof(line) - 1;
+    memcpy(line, row, cl);
+    line[cl] = 0;
+    char addr[48] = {0}, body[SMS_BODY + 1] = {0};
+    const char *a = strstr(line, "address=");
+    const char *b = strstr(line, ", body=");
+    if (a) {
+      const char *ae = b ? b : line + cl;
+      size_t al = utf8_clamp(a + 8, (size_t)(ae - (a + 8)), sizeof(addr) - 1);
+      memcpy(addr, a + 8, al);
+      addr[al] = 0;
+    }
+    if (b) {
+      size_t bl = utf8_clamp(b + 7, strlen(b + 7), SMS_BODY);
+      memcpy(body, b + 7, bl);
+      body[bl] = 0;
+    }
+    char aesc[96], besc[SMS_BODY * 2 + 1];
+    jesc(addr, aesc, sizeof aesc);
+    jesc(body, besc, sizeof besc);
+    if (ao + 220 < sizeof(arr))
+      ao += (size_t)snprintf(arr + ao, sizeof(arr) - ao,
+                             "%s{\"address\":\"%s\",\"body\":\"%s\"}",
+                             n ? "," : "", aesc, besc);
+    n++;
+    if (!nl)
+      break;
+    p = row + rl + 1;
+  }
+  snprintf(out, out_len,
+           "{\"ok\":true,\"data\":{\"count\":%d,\"messages\":[%s]}}", n, arr);
+  return 0;
+}
+
 static int cell_dispatch(overseer_ctx_t *ctx, const char *cmd,
                          const char *args_json, char *out, size_t out_len) {
   if (strcmp(cmd, "status") == 0 || strcmp(cmd, "signal") == 0 ||
@@ -382,6 +457,8 @@ static int cell_dispatch(overseer_ctx_t *ctx, const char *cmd,
   }
   if (strcmp(cmd, "sim") == 0)
     return cell_sim(out, out_len);
+  if (strcmp(cmd, "sms") == 0)
+    return cell_sms(out, out_len);
 
   /* M5b: force RAT (allowed network types). Session-gated; the undo
    * restores the prior mask (read via get-names -> binary). */
