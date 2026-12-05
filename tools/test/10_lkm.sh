@@ -52,8 +52,10 @@ has "nf_hook@PRE_ROUTING" "$r" && ok "insmod: nf_hook@PRE_ROUTING registered" ||
 has "LKM loaded" "$r" && ok "insmod: load message" || bad "insmod: load message"
 
 # The marked counter climbs with inbound traffic (5 pings -> 5 replies).
+# 8.8.8.8 (not the wifi gateway) so the test holds whether the phone is on
+# wlan0 or cellular — inbound IPv4 hits the PRE_ROUTING hook either way.
 m0=$(num "cat /sys/module/overseer/parameters/marked")
-sh "ping -c 5 -W 1 192.168.45.1 >/dev/null 2>&1" >/dev/null
+sh "ping -c 5 -W 1 8.8.8.8 >/dev/null 2>&1" >/dev/null
 m1=$(num "cat /sys/module/overseer/parameters/marked")
 if [ "${m1:-0}" -ge "$(( ${m0:-0} + 5 ))" ] 2>/dev/null; then
   ok "marked counter climbs ($m0 -> $m1)"

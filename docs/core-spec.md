@@ -44,6 +44,8 @@ sniffing is an external Ubertooth/Comet job).
    +-- cell:   dumpsys telephony/isub + cmd phone (M5a reads + M5b control;
    |           modem radio-HAL-owned, no raw QMI/diag in userspace;
    |           poc-cell.md)
+   +-- sys:    SELinux/Doze + getprop/setprop + LKM insmod/rmmod (/sys,
+   |           /proc reads, shell-out; poc-sys.md)
    +-- state store: /data/adb/overseer/state (sessions, snapshots, logs)
    v
  kernel: nft, tc, veth, clsact, nl80211, our LKM (M6 nf_hook fast path;

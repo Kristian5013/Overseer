@@ -102,6 +102,7 @@ extern const overseer_module_t net_module;
 extern const overseer_module_t wifi_module;
 extern const overseer_module_t bt_module;
 extern const overseer_module_t cell_module;
+extern const overseer_module_t sys_module;
 
 static const overseer_module_t core_module = {
     .name = "core",
@@ -301,6 +302,7 @@ int main(int argc, char **argv)
   module_register(&wifi_module);
   module_register(&bt_module);
   module_register(&cell_module);
+  module_register(&sys_module);
   for (int m = 0; m < g_ctx.nmodules; m++)
     if (g_ctx.modules[m]->init)
       g_ctx.modules[m]->init(&g_ctx);
