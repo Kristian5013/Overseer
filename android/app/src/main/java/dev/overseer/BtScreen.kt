@@ -26,13 +26,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
-/** Bluetooth domain: status / paired / nearby + adapter & BLE control. */
+/**
+ * Bluetooth domain — adapter control + the paired / nearby / profile
+ * arsenal. (GATT-MITM / relay / MAC-spoof are app/HAL-bound, not daemon.)
+ */
 @Composable
 fun BtScreen() {
     var status by remember { mutableStateOf<JsonObject?>(null) }
     var paired by remember { mutableStateOf<JsonObject?>(null) }
+    var nearby by remember { mutableStateOf<JsonObject?>(null) }
+    var profiles by remember { mutableStateOf<JsonObject?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -41,8 +45,12 @@ fun BtScreen() {
         scope.launch {
             val s = withContext(Dispatchers.IO) { DaemonClient.request("bt.status") }
             val p = withContext(Dispatchers.IO) { DaemonClient.request("bt.paired") }
+            val nr = withContext(Dispatchers.IO) { DaemonClient.request("bt.nearby") }
+            val pr = withContext(Dispatchers.IO) { DaemonClient.request("bt.profiles") }
             status = s.getOrNull()?.get("data")?.jsonObject
             paired = p.getOrNull()?.get("data")?.jsonObject
+            nearby = nr.getOrNull()?.get("data")?.jsonObject
+            profiles = pr.getOrNull()?.get("data")?.jsonObject
             error = if (status == null && paired == null) "daemon unreachable" else null
         }
     }
@@ -55,44 +63,68 @@ fun BtScreen() {
     }
     LaunchedEffect(Unit) { load() }
 
-    Column(Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState())) {
+    Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState())) {
         Text("Bluetooth", style = MaterialTheme.typography.headlineMedium)
-        Text("adapter control; GATT/relay are app-bound",
+        Text("adapter, paired / nearby / profiles; GATT/relay app-bound",
             style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(8.dp))
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 
         status?.let { d ->
-            SectionHeader("Adapter")
-            KV("state", d.s("state"))
-            KV("name", d.s("name"))
-            KV("address", d.s("address"))
-            KV("uptime", d.s("uptime"))
+            ToolCard("Adapter") {
+                KV("state", d.s("state"))
+                KV("name", d.s("name"))
+                KV("address", d.s("address"))
+                KV("uptime", d.s("uptime"))
+            }
         } ?: DashLine("Adapter")
 
         paired?.let { d ->
             val arr = d["devices"]?.jsonArray
-            SectionHeader("Paired (${arr?.size ?: 0})")
-            arr?.take(6)?.forEach { c ->
-                val cs = c.jsonObject
-                Text("  • ${cs.s("name")} ${cs.s("addr")}",
-                    style = MaterialTheme.typography.bodySmall)
+            ToolCard("Paired (${arr?.size ?: 0})") {
+                arr?.take(8)?.forEach { c ->
+                    val cs = c.jsonObject
+                    Text("  • ${cs.s("name")}  ${cs.s("addr")}  ${cs.s("class")}",
+                        style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
 
-        SectionHeader("Controls")
-        Row {
-            Button(onClick = { act("bt.adapter", """{"state":"on"}""") }) { Text("Adapter on") }
-            Button(onClick = { act("bt.adapter", """{"state":"off"}""") }) { Text("Off") }
+        nearby?.let { d ->
+            val arr = d["devices"]?.jsonArray
+            ToolCard("Nearby (${d.s("count")})") {
+                arr?.take(8)?.forEach { c ->
+                    val cs = c.jsonObject
+                    Text("  • ${cs.s("name")}  ${cs.s("addr")}",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
-        Row {
-            Button(onClick = { act("bt.ble", """{"state":"on"}""") }) { Text("BLE on") }
-            Button(onClick = { act("bt.ble", """{"state":"off"}""") }) { Text("BLE off") }
+
+        profiles?.let { d ->
+            val arr = d["profiles"]?.jsonArray
+            ToolCard("Profiles (${arr?.size ?: 0})") {
+                arr?.take(12)?.forEach { c ->
+                    Text("  • ${c.jsonObject.s("profile")}",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
-        Spacer(Modifier.height(8.dp))
-        Text("adapter/BLE are session-gated — start a session first.",
-            style = MaterialTheme.typography.bodySmall)
+
+        ToolCard("Controls") {
+            Row {
+                Button(onClick = { act("bt.adapter", """{"state":"on"}""") }) { Text("Adapter on") }
+                Button(onClick = { act("bt.adapter", """{"state":"off"}""") }) { Text("Off") }
+            }
+            Row {
+                Button(onClick = { act("bt.ble", """{"state":"on"}""") }) { Text("BLE on") }
+                Button(onClick = { act("bt.ble", """{"state":"off"}""") }) { Text("BLE off") }
+            }
+            Text("adapter/BLE are session-gated — start a session first.",
+                style = MaterialTheme.typography.bodySmall)
+        }
+
         Spacer(Modifier.height(12.dp))
         Button(onClick = { load() }) { Text("Refresh") }
     }
