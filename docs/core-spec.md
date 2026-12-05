@@ -46,7 +46,8 @@ sniffing is an external Ubertooth/Comet job).
    |           poc-cell.md)
    +-- state store: /data/adb/overseer/state (sessions, snapshots, logs)
    v
- kernel: nft, tc, veth, clsact, nl80211, (our LKM in M6)
+ kernel: nft, tc, veth, clsact, nl80211, our LKM (M6 nf_hook fast path;
+        GKI android15-6.6 build + ksud insmod; poc-lkm.md)
 ```
 
 ## 4. Modules (C API)

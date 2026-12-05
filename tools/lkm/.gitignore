@@ -1,0 +1,9 @@
+# kernel-module build artifacts (only overseer.c + Makefile are tracked)
+*.o
+*.ko
+*.mod
+*.mod.o
+Module.symvers
+modules.order
+.*.cmd
+.tmp_versions/
