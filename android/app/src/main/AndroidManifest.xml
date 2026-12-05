@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- The app drives overseerd (root daemon) + talks to its socket. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:label="Overseer"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
