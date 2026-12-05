@@ -217,15 +217,22 @@ static int wifi_dispatch(overseer_ctx_t *ctx, const char *cmd,
                          "\"channels\":[",
                          dev, count);
     for (int i = 0; i < count && q + 1 < out_len; i++) {
-      q += (size_t)snprintf(
-          out + q, out_len - q,
-          "%s{\"freq_mhz\":%u,\"in_use\":%u,\"time_ms\":%llu,"
-          "\"busy_ms\":%llu,\"noise_mbm\":%d}",
-          i ? "," : "", arr[i].freq_mhz, arr[i].in_use,
-          (unsigned long long)arr[i].time_ms,
-          (unsigned long long)arr[i].busy_ms, arr[i].noise_mbm);
+      size_t avail = out_len - q;
+      int n = snprintf(out + q, avail,
+                       "%s{\"freq_mhz\":%u,\"in_use\":%u,\"time_ms\":%llu,"
+                       "\"busy_ms\":%llu,\"noise_mbm\":%d}",
+                       i ? "," : "", arr[i].freq_mhz, arr[i].in_use,
+                       (unsigned long long)arr[i].time_ms,
+                       (unsigned long long)arr[i].busy_ms, arr[i].noise_mbm);
+      if (n < 0)
+        break;
+      /* clamp so q never overshoots out_len — else the final
+       * `out_len - q` wraps to ~SIZE_MAX and FORTIFY trips (SSIZE_MAX),
+       * which killed the daemon on a full survey buffer. */
+      q += ((size_t)n >= avail) ? avail - 1 : (size_t)n;
     }
-    q = (size_t)snprintf(out + q, out_len - q, "]}}");
+    if (q < out_len)
+      q = (size_t)snprintf(out + q, out_len - q, "]]}");
     (void)q;
     return 0;
   }
