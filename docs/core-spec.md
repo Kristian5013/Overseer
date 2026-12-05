@@ -38,7 +38,8 @@ sniffing is an external Ubertooth/Comet job).
    +-- engine: rule DSL -> session state diff -> apply / restore
    +-- netlink: RTNETLINK (link/neigh/route), TC (netem/tbf/clsact), NL80211
    +-- nftables: libmnl + libnftnl (mark rules, counters)
-   +-- bt:     btmgmt/hci            (M4)
+   +-- bt:     dumpsys/cmd BluetoothManagerService (M4 — no hci dev on
+            S25 Ultra: QTI HAL owns the chip, raw HCI dead; poc-bt.md)
    +-- cell:   QMI + diag             (M5)
    +-- state store: /data/adb/overseer/state (sessions, snapshots, logs)
    v
