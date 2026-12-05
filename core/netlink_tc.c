@@ -149,7 +149,7 @@ int ovr_tc_qdisc_add_root(const char *dev, const char *kind)
   if (fd < 0)
     return -1;
 
-  uint8_t buf[NLMSG_HDRLEN + TC_HDR_LEN + 64] = {0};
+  uint8_t buf[NLMSG_HDRLEN + TC_HDR_LEN + 128] = {0};
   struct nlmsghdr *h = (struct nlmsghdr *)buf;
   struct tcmsg *t = (struct tcmsg *)NLMSG_DATA(h);
   tcmsg_init(t, (int)ifi, OVR_QDISC_HANDLE, 0xFFFFFFFF /* TC_H_ROOT */);
@@ -179,6 +179,48 @@ int ovr_tc_qdisc_add_root(const char *dev, const char *kind)
     g.version = 3; /* HTB_VER 0x30011 >> 16 == TC_HTB_MAJOR */
     int ilen = attr_put(inner, TCA_HTB_INIT, &g, sizeof(g));
     nest->rta_len = RTA_LENGTH(0) + RTA_ALIGN(ilen);
+    h->nlmsg_len =
+        (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(TC_HDR_LEN)) + kind_len +
+                   nest->rta_len);
+  } else if (strcmp(kind, "netem") == 0) {
+    /* netem_init bails -EINVAL without TCA_OPTIONS, and parse_attr
+     * requires the opt payload to cover struct tc_netem_qopt (6 x __u32
+     * = 24B); the kernel reads latency/limit/gap/loss/duplicate/jitter
+     * straight from it. Send sane defaults: 1000-pkt limit, no
+     * delay/loss/gap/dup/jitter. */
+    struct rtattr *nest = a;
+    struct tc_netem_qopt q;
+    memset(&q, 0, sizeof(q));
+    q.limit = 1000;
+    nest->rta_type = TCA_OPTIONS | NLA_FLAG;
+    memcpy(nest + 1, &q, sizeof(q));
+    nest->rta_len = (unsigned short)RTA_LENGTH(sizeof(q));
+    h->nlmsg_len =
+        (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(TC_HDR_LEN)) + kind_len +
+                   nest->rta_len);
+  } else if (strcmp(kind, "tbf") == 0) {
+    /* tbf_init bails -EINVAL without TCA_OPTIONS; tbf_change needs
+     * TCA_TBF_PARMS (struct tc_tbf_qopt) + a non-zero buffer. Default:
+     * 1 Mbit/s (rate_bytes_ps = max(rate, rate64) = 125000 B/s),
+     * ethernet linklayer (skips the rate-table path), 1000-pkt limit,
+     * 32 kB burst, 1500 mtu. */
+    struct rtattr *nest = a;
+    struct tc_tbf_qopt q;
+    memset(&q, 0, sizeof(q));
+    q.rate.rate = 125000;
+    q.rate.linklayer = TC_LINKLAYER_ETHERNET;
+    q.limit = 1000;
+    q.buffer = 32000;
+    q.mtu = 1500;
+    nest->rta_type = TCA_OPTIONS | NLA_FLAG;
+    nest->rta_len = 0;
+    struct rtattr *inner = (struct rtattr *)(nest + 1);
+    int l1 = attr_put(inner, TCA_TBF_PARMS, &q, sizeof(q));
+    inner = (struct rtattr *)((uint8_t *)inner + RTA_ALIGN(l1));
+    __u32 burst = 32000;
+    int l2 = attr_put(inner, TCA_TBF_BURST, &burst, sizeof(burst));
+    nest->rta_len = (unsigned short)(RTA_LENGTH(0) + RTA_ALIGN(l1) +
+                                     RTA_ALIGN(l2));
     h->nlmsg_len =
         (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(TC_HDR_LEN)) + kind_len +
                    nest->rta_len);

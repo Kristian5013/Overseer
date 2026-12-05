@@ -49,7 +49,7 @@ fun NetScreen() {
                 DaemonClient.request("net.status", """{"dev":"$dev"}""")
             }
             val t = withContext(Dispatchers.IO) {
-                DaemonClient.request("tc.show", """{"dev":"$dev"}""")
+                DaemonClient.request("net.tc.show", """{"dev":"$dev"}""")
             }
             status = s.getOrNull()?.get("data")?.jsonObject
             tcshow = t.getOrNull()?.get("data")?.jsonObject
@@ -58,6 +58,7 @@ fun NetScreen() {
     }
     fun act(cmd: String, args: String) {
         scope.launch {
+            withContext(Dispatchers.IO) { DaemonClient.request("session.start", """{"name":"auto"}""") }
             val r = withContext(Dispatchers.IO) { DaemonClient.request(cmd, args) }
             r.onSuccess { result = it.toString(); error = null }
                 .onFailure { error = it.message }
@@ -112,9 +113,9 @@ fun NetScreen() {
 
         ToolCard("tc controls (session-gated)") {
             Row {
-                Button(onClick = { act("tc.add", """{"dev":"$dev","kind":"netem"}""") }) { Text("+ netem") }
-                Button(onClick = { act("tc.add", """{"dev":"$dev","kind":"tbf"}""") }) { Text("+ tbf") }
-                Button(onClick = { act("tc.del", """{"dev":"$dev"}""") }) { Text("- root") }
+                Button(onClick = { act("net.tc.add", """{"dev":"$dev","kind":"netem"}""") }) { Text("+ netem") }
+                Button(onClick = { act("net.tc.add", """{"dev":"$dev","kind":"tbf"}""") }) { Text("+ tbf") }
+                Button(onClick = { act("net.tc.del", """{"dev":"$dev"}""") }) { Text("- root") }
             }
             Text("tc root qdisc add/del; netem = throttle base, tbf = shaper.",
                 style = MaterialTheme.typography.bodySmall)

@@ -60,6 +60,7 @@ fun CellScreen() {
     }
     fun act(cmd: String, args: String = "{}") {
         scope.launch {
+            withContext(Dispatchers.IO) { DaemonClient.request("session.start", """{"name":"auto"}""") }
             val r = withContext(Dispatchers.IO) { DaemonClient.request(cmd, args) }
             r.onSuccess { result = it.toString(); error = null }
                 .onFailure { error = it.message }
