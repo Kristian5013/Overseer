@@ -108,6 +108,19 @@ has '"ims"' "$r" && ok "cell.ims off: responds" || bad "cell.ims off"
 r=$($CLI '{"cmd":"cell.ims","args":{"state":"on"}}')
 has '"ims"' "$r" && ok "cell.ims on: responds" || bad "cell.ims on"
 
+# ---- M5b: mobile data (svc data enable/disable) ----
+# Session-gated; the undo restores the prior data state.
+$CLI '{"cmd":"session.start","args":{"name":"t-cell-data"}}' >/dev/null
+r=$($CLI '{"cmd":"cell.data","args":{"state":"off"}}')
+has '"ok":true' "$r" && ok "cell.data off: ok" || bad "cell.data off: ok"
+has '"prior"' "$r" && ok "cell.data: prior captured" || bad "cell.data: prior"
+sleep 1
+r=$($CLI '{"cmd":"session.stop","args":{}}')
+has '"failures":0' "$r" && ok "cell.data undo: 0 failures" || bad "cell.data undo"
+sleep 1
+r=$($CLI '{"cmd":"cell.data","args":{"state":"mid"}}')
+has 'on|off' "$r" && ok "cell.data bad-state: error" || bad "cell.data bad-state"
+
 # unknown cell cmd -> error, not a crash
 r=$($CLI '{"cmd":"cell.nope","args":{}}')
 has '"ok":false' "$r" && ok "cell.nope -> error" || bad "cell.nope -> error"

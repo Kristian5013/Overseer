@@ -29,6 +29,12 @@ static const char *DS_PATHS[] = {"/system/bin/dumpsys", "/system/xbin/dumpsys",
                                  "/bin/dumpsys", "/usr/bin/dumpsys", NULL};
 static const char *CMD_PATHS[] = {"/system/bin/cmd", "/system/xbin/cmd",
                                   "/bin/cmd", "/usr/bin/cmd", NULL};
+static const char *SVC_PATHS[] = {"/system/bin/svc", "/system/xbin/svc",
+                                  "/bin/svc", "/usr/bin/svc", NULL};
+static const char *SETTINGS_PATHS[] = {"/system/bin/settings",
+                                       "/system/xbin/settings",
+                                       "/bin/settings", "/usr/bin/settings",
+                                       NULL};
 
 static char g_ds[CELL_CAP];
 
@@ -485,6 +491,54 @@ static int cell_dispatch(overseer_ctx_t *ctx, const char *cmd,
     return 0;
   }
 
+  /* M5b: mobile data on/off (svc data). Session-gated; the undo restores
+   * the prior data state (settings get global mobile_data, 1 = on). */
+  if (strcmp(cmd, "data") == 0) {
+    char state[16] = {0};
+    if (ovr_arg_str(args_json, "state", state, sizeof state) < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {state: \\\"on\\\"|\\\"off\\\"}\"}");
+      return 0;
+    }
+    int on = strcmp(state, "on") == 0;
+    if (!on && strcmp(state, "off") != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"state must be on|off\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    char *sargv[] = {"settings", "get", "global", "mobile_data", NULL};
+    char pv[16] = {0};
+    cell_run(SETTINGS_PATHS, sargv, pv, sizeof pv);
+    char *pn = strchr(pv, '\n');
+    if (pn)
+      *pn = 0;
+    const char *prior = strcmp(pv, "0") == 0 ? "off" : "on";
+    char *dargv[] = {"svc", "data", on ? "enable" : "disable", NULL};
+    char buf[256] = {0};
+    int rc = cell_run(SVC_PATHS, dargv, buf, sizeof buf);
+    if (rc != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"svc data rc=%d\"}", rc);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char before[OVERSEER_SNAP_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "cell:data");
+    snprintf(before, sizeof(before), "data=%s", prior);
+    snprintf(undo, sizeof(undo), "data:%s", prior);
+    ovr_session_add(ctx, MUT_CELL, target, before, undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"data\":\"%s\",\"prior\":\"%s\"}}",
+             on ? "on" : "off", prior);
+    return 0;
+  }
+
   snprintf(out, out_len,
            "{\"ok\":false,\"error\":\"unknown cell cmd: %s\"}", cmd);
   return 0;
@@ -503,6 +557,13 @@ static int cell_undo(overseer_ctx_t *ctx, const char *undo_cmd) {
     sub[4] = NULL;
     char buf[256];
     return cell_cmd_out(sub, buf, sizeof buf) == 0 ? 0 : -1;
+  }
+  if (strncmp(undo_cmd, "data:", 5) == 0) {
+    const char *s = undo_cmd + 5;
+    int on = strcmp(s, "on") == 0 || strcmp(s, "ON") == 0;
+    char *dargv[] = {"svc", "data", on ? "enable" : "disable", NULL};
+    char buf[256];
+    return cell_run(SVC_PATHS, dargv, buf, sizeof buf) == 0 ? 0 : -1;
   }
   return -2;
 }

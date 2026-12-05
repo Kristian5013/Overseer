@@ -1,4 +1,4 @@
-# M5a — Cell read path (poc-cell)
+# M5 — Cell domain: read path + control (poc-cell)
 
 ## Control-path verdict (probed on S25 Ultra, Dec 2026)
 
@@ -74,11 +74,20 @@ last-known-state block.
   denied** (rc 255) — the daemon reports it honestly.
 - **`cell.ims {state}`** — `cmd phone ims enable|disable`; direct action,
   rc 0 (silent success; `dumpsys ims` exposes no readable state here).
+- **`cell.data {state}`** — mobile data via `svc data enable|disable`
+  (not `cmd phone`). Session-gated (MUT_CELL): the prior state is read
+  from `settings get global mobile_data` (1 = on) and the undo re-runs
+  `svc data` to restore it.
 
 ## Limits
 
-- **Raw QMI/diag** (`/dev/smd11`) is the deeper modem layer — HAL-bound,
-  like bt's GATT/relay half; not exposed to a userspace C daemon.
-- Host has no `dumpsys`/`cmd phone` → cell commands return `rc=127` there;
-  the module is phone-oriented. `09_cell.sh` is the phone-driven regression
-  (32/32).
+- **Raw QMI/diag** — `/dev/smd11` (modem SMD, radio-owned) exists but
+  there is **no `/dev/diag` and no QMI binder service**; the radio HAL
+  wraps the modem, so raw QMI would need a QMI client over SMD (deeper
+  layer, like bt's GATT/relay half). The diag tap is an M6 LKM item.
+- **IMEI / device identity** — `dumpsys iphonesubinfo` is empty and
+  `cmd iphonesubinfo` has "No shell command implementation"; the IMEI is
+  only via the `IPhoneSubInfo` binder (`getDeviceId`), i.e. app-bound.
+- Host has no `dumpsys`/`cmd phone`/`svc` → cell commands return `rc=127`
+  there; the module is phone-oriented. `09_cell.sh` is the phone-driven
+  regression (36/36).
