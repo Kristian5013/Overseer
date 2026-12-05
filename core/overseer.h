@@ -27,6 +27,7 @@ typedef enum {
   MUT_ROUTE,
   MUT_NAT,
   MUT_WIFI_AP,
+  MUT_BT,
 } mut_kind_t;
 
 typedef struct {

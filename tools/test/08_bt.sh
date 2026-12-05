@@ -65,6 +65,49 @@ r=$($CLI '{"cmd":"bt.profiles","args":{}}')
 has '"profile"' "$r" && ok "bt.profiles: profiles present" ||
   bad "bt.profiles: profiles present"
 
+# ---- M4b: adapter control (cmd bluetooth_manager) ----
+# Adapter "off" lands at BLE_ON on Samsung (system BLE services pin the LE
+# side), so STATE_OFF is unreachable; the session undo restores the prior.
+r=$($CLI '{"cmd":"bt.status","args":{}}')
+S0=$(printf '%s' "$r" | sed -n 's/.*"state":"\([^"]*\)".*/\1/p')
+$CLI '{"cmd":"session.start","args":{"name":"t-bt-adapter"}}' >/dev/null
+r=$($CLI '{"cmd":"bt.adapter","args":{"state":"off"}}')
+has '"ok":true' "$r" && ok "bt.adapter off: ok" || bad "bt.adapter off: ok"
+has "\"prior\":\"$S0\"" "$r" && ok "bt.adapter off: prior=$S0" ||
+  bad "bt.adapter off: prior"
+sleep 2
+r=$($CLI '{"cmd":"bt.status","args":{}}')
+case "$r" in
+*'"state":"ON"'*) bad "bt.adapter off: adapter still ON" ;;
+*) ok "bt.adapter off: left ON (BLE_ON floor)" ;;
+esac
+r=$($CLI '{"cmd":"session.stop","args":{}}')
+has '"failures":0' "$r" && ok "bt.adapter undo: 0 failures" ||
+  bad "bt.adapter undo: failures"
+sleep 2
+r=$($CLI '{"cmd":"bt.status","args":{}}')
+S1=$(printf '%s' "$r" | sed -n 's/.*"state":"\([^"]*\)".*/\1/p')
+[ "$S1" = "$S0" ] && ok "bt.adapter undo: restored $S0" ||
+  bad "bt.adapter undo: $S1 != $S0"
+
+# bt.ble control (enableBle/disableBle) + undo
+$CLI '{"cmd":"session.start","args":{"name":"t-bt-ble"}}' >/dev/null
+r=$($CLI '{"cmd":"bt.ble","args":{"state":"on"}}')
+has '"ok":true' "$r" && ok "bt.ble on: ok" || bad "bt.ble on: ok"
+r=$($CLI '{"cmd":"session.stop","args":{}}')
+has '"failures":0' "$r" && ok "bt.ble undo: 0 failures" || bad "bt.ble undo"
+
+# error branches
+$CLI '{"cmd":"session.start","args":{"name":"t-bt-err"}}' >/dev/null
+r=$($CLI '{"cmd":"bt.adapter","args":{}}')
+has 'state' "$r" && ok "bt.adapter no-state: error" || bad "bt.adapter no-state"
+r=$($CLI '{"cmd":"bt.adapter","args":{"state":"mid"}}')
+has 'on|off' "$r" && ok "bt.adapter bad-state: error" || bad "bt.adapter bad-state"
+$CLI '{"cmd":"session.stop","args":{}}' >/dev/null
+r=$($CLI '{"cmd":"bt.adapter","args":{"state":"on"}}')
+has 'no active session' "$r" && ok "bt.adapter no-session: error" ||
+  bad "bt.adapter no-session"
+
 # unknown bt cmd -> error, not a crash
 r=$($CLI '{"cmd":"bt.nope","args":{}}')
 has '"ok":false' "$r" && ok "bt.nope -> error" || bad "bt.nope -> error"

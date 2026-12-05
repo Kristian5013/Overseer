@@ -30,6 +30,8 @@
 
 static const char *DS_PATHS[] = {"/system/bin/dumpsys", "/system/xbin/dumpsys",
                                  "/bin/dumpsys", "/usr/bin/dumpsys", NULL};
+static const char *CMD_PATHS[] = {"/system/bin/cmd", "/system/xbin/cmd",
+                                  "/bin/cmd", "/usr/bin/cmd", NULL};
 
 #define BT_CAP 262144 /* capture the first 256KB of dumpsys stdout */
 #define BT_NEARBY_MAX 20 /* nearby devices emitted per call (resp is 4KB) */
@@ -39,8 +41,9 @@ static char g_ds[BT_CAP];
 /* fork + pipe(STDOUT) + execv over a path list; capture the first
  * out_len-1 bytes of stdout, drain (discard) the rest; waitpid. Returns
  * the exit code (0 ok) or a negative errno. Mirrors iptc_nat.c's ipt_run
- * but captures stdout instead of stderr. */
-static int bt_run(char **argv, char *out, size_t out_len) {
+ * but captures stdout instead of stderr. `paths` selects the binary
+ * (DS_PATHS for dumpsys reads, CMD_PATHS for cmd bluetooth_manager). */
+static int bt_run(const char **paths, char **argv, char *out, size_t out_len) {
   int pipefd[2];
   pid_t pid;
   int status;
@@ -59,8 +62,8 @@ static int bt_run(char **argv, char *out, size_t out_len) {
     close(pipefd[0]);
     dup2(pipefd[1], STDOUT_FILENO);
     close(pipefd[1]);
-    for (int i = 0; DS_PATHS[i]; i++)
-      execv(DS_PATHS[i], argv);
+    for (int i = 0; paths[i]; i++)
+      execv(paths[i], argv);
     _exit(127);
   }
   close(pipefd[1]);
@@ -361,16 +364,50 @@ static int bt_profiles(char *out, size_t out_len) {
                   count, arr);
 }
 
+/* ---- M4b: adapter control (cmd bluetooth_manager) ---- */
+
+/* Run `cmd bluetooth_manager <sub>` (one subcommand); returns exit code. */
+static int bt_cmd1(const char *sub) {
+  char *argv[] = {"cmd", "bluetooth_manager", (char *)sub, NULL};
+  char buf[256];
+  return bt_run(CMD_PATHS, argv, buf, sizeof buf);
+}
+
+/* Adapter on/off: cmd enable|disable. On→enable + wait-for-state:STATE_ON.
+ * Off→disable: on Samsung the adapter lands at BLE_ON (system BLE services
+ * — NearbyService/BeaconManager — pin the LE side), so STATE_OFF is
+ * unreachable and we must NOT wait for it. Returns 0 on success. */
+static int bt_adapter_set(int on) {
+  int rc = bt_cmd1(on ? "enable" : "disable");
+  if (rc != 0)
+    return rc;
+  if (!on)
+    return 0; /* BLE_ON is the floor; no wait-for-state:STATE_OFF */
+  return bt_cmd1("wait-for-state:STATE_ON");
+}
+
+/* BLE-only mode on/off: cmd enableBle|disableBle. */
+static int bt_ble_set(int on) { return bt_cmd1(on ? "enableBle" : "disableBle"); }
+
+/* Read the adapter state from a fresh dumpsys ("ON"/"OFF"); -1 on failure. */
+static int bt_state_now(char *out, size_t out_len) {
+  char *argv[] = {"dumpsys", "bluetooth_manager", NULL};
+  if (bt_run(DS_PATHS, argv, g_ds, sizeof g_ds) != 0)
+    return -1;
+  const char *bs = strstr(g_ds, "Bluetooth Status:");
+  if (!bs)
+    return -1;
+  return val_after(bs, "State:", '\n', out, out_len) ? 0 : -1;
+}
+
 /* ---- module ---- */
 
 static int bt_dispatch(overseer_ctx_t *ctx, const char *cmd,
                        const char *args_json, char *out, size_t out_len) {
-  (void)ctx;
-  (void)args_json;
   if (strcmp(cmd, "status") == 0 || strcmp(cmd, "paired") == 0 ||
       strcmp(cmd, "nearby") == 0 || strcmp(cmd, "profiles") == 0) {
     char *argv[] = {"dumpsys", "bluetooth_manager", NULL};
-    int rc = bt_run(argv, g_ds, sizeof g_ds);
+    int rc = bt_run(DS_PATHS, argv, g_ds, sizeof g_ds);
     if (rc != 0) {
       snprintf(out, out_len,
                "{\"ok\":false,\"error\":\"dumpsys rc=%d\"}", rc);
@@ -384,9 +421,76 @@ static int bt_dispatch(overseer_ctx_t *ctx, const char *cmd,
       return bt_nearby(out, out_len);
     return bt_profiles(out, out_len);
   }
+
+  if (strcmp(cmd, "adapter") == 0 || strcmp(cmd, "ble") == 0) {
+    char state[16] = {0};
+    if (ovr_arg_str(args_json, "state", state, sizeof state) < 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"args: {state: \\\"on\\\"|\\\"off\\\"}\"}");
+      return 0;
+    }
+    int on = strcmp(state, "on") == 0;
+    if (!on && strcmp(state, "off") != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"state must be on|off\"}");
+      return 0;
+    }
+    if (!ctx->session.active) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"no active session\"}");
+      return 0;
+    }
+    int is_adapter = strcmp(cmd, "adapter") == 0;
+    /* prior state for the undo (adapter is readable; BLE records the
+     * inverse of what we set). */
+    char prior[16] = {0};
+    if (is_adapter)
+      bt_state_now(prior, sizeof prior);
+    int rc = is_adapter ? bt_adapter_set(on) : bt_ble_set(on);
+    if (rc != 0) {
+      snprintf(out, out_len,
+               "{\"ok\":false,\"error\":\"%s rc=%d\"}", cmd, rc);
+      return 0;
+    }
+    char target[OVERSEER_TARGET_MAX];
+    char before[OVERSEER_SNAP_MAX];
+    char undo[OVERSEER_SNAP_MAX];
+    snprintf(target, sizeof(target), "bt:%s", cmd);
+    if (is_adapter) {
+      /* undo restores the prior: ON→on, anything else (BLE_ON/OFF)→off */
+      const char *pl = (strcmp(prior, "ON") == 0) ? "on" : "off";
+      snprintf(before, sizeof(before), "state=%s", prior[0] ? prior : "?");
+      snprintf(undo, sizeof(undo), "adapter:%s", pl);
+    } else {
+      snprintf(before, sizeof(before), "ble=%s", on ? "on" : "off");
+      snprintf(undo, sizeof(undo), "ble:%s", on ? "off" : "on");
+    }
+    ovr_session_add(ctx, MUT_BT, target, before, undo);
+    snprintf(out, out_len,
+             "{\"ok\":true,\"data\":{\"%s\":\"%s\",\"prior\":\"%s\"}}", cmd,
+             on ? "on" : "off", prior[0] ? prior : "?");
+    return 0;
+  }
+
   snprintf(out, out_len,
            "{\"ok\":false,\"error\":\"unknown bt cmd: %s\"}", cmd);
   return 0;
+}
+
+/* Session undo: restore adapter / BLE state. 0 ok, -1 fail, -2 not mine. */
+static int bt_undo(overseer_ctx_t *ctx, const char *undo_cmd) {
+  (void)ctx;
+  if (strncmp(undo_cmd, "adapter:", 8) == 0) {
+    const char *s = undo_cmd + 8;
+    int on = strcmp(s, "on") == 0 || strcmp(s, "ON") == 0;
+    return bt_adapter_set(on) == 0 ? 0 : -1;
+  }
+  if (strncmp(undo_cmd, "ble:", 4) == 0) {
+    const char *s = undo_cmd + 4;
+    int on = strcmp(s, "on") == 0 || strcmp(s, "ON") == 0;
+    return bt_ble_set(on) == 0 ? 0 : -1;
+  }
+  return -2;
 }
 
 static int bt_init(overseer_ctx_t *ctx) {
@@ -403,5 +507,5 @@ const overseer_module_t bt_module = {
     .init = bt_init,
     .shutdown = bt_shutdown,
     .dispatch = bt_dispatch,
-    .undo = NULL, /* M4a is reads-only; M4b adds adapter-control undo */
+    .undo = bt_undo, /* M4b: adapter/BLE state restore */
 };

@@ -1,4 +1,4 @@
-# M4a — Bluetooth read path (poc-bt)
+# M4a/M4b — Bluetooth read path + adapter control (poc-bt)
 
 ## Control-path verdict (probed on S25 Ultra, Dec 2026)
 
@@ -40,8 +40,27 @@ M4a is **reads-only, argless**:
 
 `bt_run()` captures the first 256 KB of `dumpsys bluetooth_manager`
 stdout and drains the rest — the full dump is ~2 MB but every section we
-parse lives in the first ~100 lines. `undo = NULL` (M4b adds adapter-control
-undo).
+parse lives in the first ~100 lines. `undo` restores adapter/BLE state
+(M4b).
+
+## M4b — adapter control (`cmd bluetooth_manager`)
+
+`bt.adapter {state: "on"|"off"}` and `bt.ble {state}` are **session-gated
+mutations** (MUT_BT): the module reads the prior state, applies
+`cmd bluetooth_manager enable|disable` / `enableBle|disableBle`, and
+records an undo that restores the prior on `session.stop`.
+
+**Samsung state machine (verified live):** the adapter only oscillates
+**ON ↔ BLE_ON** — `disable` lands at `BLE_ON` (NearbyService /
+BeaconManager / McfD keep the LE side pinned), so **`STATE_OFF` is
+unreachable** and `wait-for-state:STATE_OFF` *fails*. Therefore:
+
+- `on`  → `enable` + `wait-for-state:STATE_ON` (confirms the transition);
+- `off` → `disable` only — no wait, BLE_ON is the floor;
+- undo restores: prior `ON` → `on`, prior `BLE_ON`/`OFF` → `off`.
+
+`bt.ble` records the inverse of what it set (the BLE-mode state is not
+separately readable from dumpsys, so `prior` is `?`).
 
 ## Parsing quirks (verified live)
 
@@ -62,15 +81,16 @@ undo).
 - Korean device names pass through UTF-8 (`KRISTIAN의 S25 Ultra`); `jesc`
   escapes `"`/`\`/control chars and passes UTF-8 bytes through.
 
-## Limits / M4b
+## Limits
 
 - `nearby` capped at 20 devices per call (the IPC resp buffer is
   `OVERSEER_LINE_MAX` = 4096); `truncated` flags the rest.
-- **M4b (active)**: adapter on/off/BLE via `cmd bluetooth_manager`
-  (session-gated mutations + undo) is feasible. **GATT-MITM / relay /
-  discovery / pairing-exploits are NOT exposed by cmd/dumpsys** — they
-  need the Bluetooth API (app/Kotlin) or the QTI HAL binder, so the
-  "active" half is bounded on this phone until one of those is wired.
+- **Daemon-reachable bt = reads (M4a) + adapter power/BLE control (M4b).**
+  The "active/offensive" half — GATT-MITM, relay, discovery, pairing
+  exploits, MAC spoof — is **NOT exposed by `cmd`/`dumpsys`**; it lives in
+  `android.bluetooth.IBluetoothManager` (binder) / the Bluetooth API
+  (app/Kotlin) / the QTI HAL. On this phone that half is **app-bound, not
+  daemon-bound** (unlike net/wifi, where the daemon does the mutations).
 - Host has no `dumpsys` → bt commands return `dumpsys rc=127` there; the
   module is phone-oriented (like the wifi AP path). `08_bt.sh` is the
-  phone-driven regression (13/13).
+  phone-driven regression (23/23).
