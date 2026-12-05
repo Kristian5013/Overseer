@@ -898,6 +898,33 @@ int ovr_wifi_survey(const char *dev, ovr_wifi_survey_t *out, int n, int *count)
   return 0;
 }
 
+/* Current-association BSSID from the kernel scan cache: the BSS whose
+ * SSID and frequency match the client interface's configuration.
+ * Qualcomm's wcn driver puts the phone's own MAC in its station entry
+ * (mac80211 puts the AP there instead), so the station MAC is not
+ * always the BSSID — the scan cache is the driver-neutral source.
+ * Returns 0 + best match, -1 when the cache holds no match. */
+static int bss_find_current(const char *dev, const char *ssid,
+                            uint32_t freq_mhz, char *bssid_out)
+{
+  ovr_wifi_scan_bss_t arr[16];
+  int count = 0;
+  if (ovr_wifi_scan_results(dev, arr, 16, &count) < 0)
+    return -1;
+  int best_i = -1;
+  for (int i = 0; i < count; i++) {
+    if (arr[i].ssid[0] && !strcmp(arr[i].ssid, ssid) &&
+        arr[i].freq_mhz == freq_mhz && arr[i].signal_mbm > -10000) {
+      if (best_i < 0 || arr[i].signal_mbm > arr[best_i].signal_mbm)
+        best_i = i;
+    }
+  }
+  if (best_i < 0)
+    return -1;
+  snprintf(bssid_out, 18, "%s", arr[best_i].bssid);
+  return 0;
+}
+
 /* High-level composite: iface + station link info in one struct. */
 int ovr_wifi_status(const char *dev, ovr_wifi_status_t *st)
 {
@@ -923,9 +950,17 @@ int ovr_wifi_status(const char *dev, ovr_wifi_status_t *st)
   ovr_wifi_station_info_t s;
   if (ovr_wifi_station_info(dev, &s) == 0) {
     st->bssid[0] = 0;
-    /* In managed mode the station entry's MAC is the AP's BSSID. */
-    if (st->iftype == OVR_WIFI_IFTYPE_STATION)
+    char bssid[18] = {0};
+    if (st->iftype == OVR_WIFI_IFTYPE_STATION && st->freq_mhz &&
+        st->ssid[0] &&
+        bss_find_current(dev, st->ssid, st->freq_mhz, bssid) == 0) {
+      /* Scan-cache match wins: driver-neutral (mac80211 station entry
+       * holds the AP, the wcn entry holds our own MAC). */
+      snprintf(st->bssid, sizeof(st->bssid), "%s", bssid);
+    } else if (st->iftype == OVR_WIFI_IFTYPE_STATION) {
+      /* Fallback: station entry's MAC (the AP on mac80211). */
       snprintf(st->bssid, sizeof(st->bssid), "%s", s.mac);
+    }
     st->signal_mbm = s.signal_mbm;
     st->signal_avg_mbm = s.signal_avg_mbm;
     st->tx_rate_mbps = s.tx_rate_mbps;

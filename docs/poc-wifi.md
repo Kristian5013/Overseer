@@ -82,7 +82,7 @@ enum names drift from the uapi — the kernel source is the authority.
 
 | cmd | kernel | note |
 |---|---|---|
-| `wifi.status` | GET_INTERFACE + GET_STATION(self) | iftype/ssid/bssid/freq/tx_power + own signal & rates from the station entry |
+| `wifi.status` | GET_INTERFACE + GET_STATION(self) | iftype/ssid/bssid/freq/tx_power + own signal & rates from the station entry. **BSSID source is driver-dependent**: mac80211 puts the AP in the station entry, the wcn driver puts the phone's own MAC — so status resolves the BSSID from the scan cache (BSS whose SSID+freq match the client config, strongest signal wins), falling back to the station MAC. Verified both sides: phone bssid = dumpsys BSSID = 38:f4:5e:13:d9:42. |
 | `wifi.stations` | GET_STATION, filter by ifindex | nested STA_INFO stats; AP MAC + assoc stations |
 | `wifi.scan` | TRIGGER_SCAN + poll GET_SCAN | EPERM (non-root) → cached results with `"stale":true` instead of an error. After a trigger the cache is **polled** (500ms steps, budget `wait_ms`+5s, cap 15s) and the read with the most BSSes wins: the wcn driver fills the kernel scan cache progressively over a long scan, and a GET_SCAN dump *blocks* while a scan is in flight — each `recv` is bounded with `SO_RCVTIMEO` (2s) so a blocked dump yields a partial cache instead of hanging. |
 | `wifi.survey` | GET_SURVEY | channel stats, may be empty |
