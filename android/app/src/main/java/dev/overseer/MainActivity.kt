@@ -3,6 +3,7 @@ package dev.overseer
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,9 +11,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,19 +38,51 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * Overseer — the root-toolkit UI. First real screen: live daemon status
- * (version + registered modules) via the overseerd socket, with a refresh.
- * The Devices / Rules / Sessions / Telemetry / Domains screens build on
- * this client.
+ * Overseer — the root-toolkit UI. Bottom-nav shell over the daemon:
+ * Status (daemon version + modules), Domains (live wifi/bt/cell/net state),
+ * Sessions (apply/restore control). All screens talk to overseerd through
+ * [DaemonClient].
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    StatusScreen()
-                }
+                OverseerApp()
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverseerApp() {
+    var tab by remember { mutableStateOf(0) }
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = tab == 0, onClick = { tab = 0 },
+                    icon = { Icon(Icons.Default.Info, contentDescription = "Status") },
+                    label = { Text("Status") },
+                )
+                NavigationBarItem(
+                    selected = tab == 1, onClick = { tab = 1 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Domains") },
+                    label = { Text("Domains") },
+                )
+                NavigationBarItem(
+                    selected = tab == 2, onClick = { tab = 2 },
+                    icon = { Icon(Icons.Default.List, contentDescription = "Sessions") },
+                    label = { Text("Sessions") },
+                )
+            }
+        },
+    ) { padding ->
+        Box(Modifier.padding(padding)) {
+            when (tab) {
+                0 -> StatusScreen()
+                1 -> DomainsScreen()
+                else -> SessionsScreen()
             }
         }
     }
