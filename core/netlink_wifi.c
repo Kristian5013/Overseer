@@ -47,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -74,6 +75,7 @@ _Static_assert(sizeof(struct ovr_genlmsghdr) == 4, "genlmsghdr wire size");
 enum {
   OVR_WIFI_CMD_GET_INTERFACE = 5,
   OVR_WIFI_CMD_NEW_INTERFACE = 7,
+  OVR_WIFI_CMD_DEL_INTERFACE = 8,
   OVR_WIFI_CMD_START_AP = 15,
   OVR_WIFI_CMD_STOP_AP = 16,
   OVR_WIFI_CMD_GET_STATION = 17,
@@ -83,6 +85,11 @@ enum {
   OVR_WIFI_CMD_NEW_SCAN_RESULTS = 34,
   OVR_WIFI_CMD_GET_SURVEY = 50,
   OVR_WIFI_CMD_NEW_SURVEY_RESULTS = 51,
+  OVR_WIFI_CMD_CONNECT = 46,
+  OVR_WIFI_CMD_NEW_CONNECT = 47,
+  OVR_WIFI_CMD_DISCONNECT = 48,
+  OVR_WIFI_CMD_AUTHENTICATE = 37,
+  OVR_WIFI_CMD_ASSOCIATE = 38,
 };
 
 enum {
@@ -100,6 +107,7 @@ enum {
   OVR_WIFI_ATTR_DTIM_PERIOD = 13,
   OVR_WIFI_ATTR_BEACON_HEAD = 14,
   OVR_WIFI_ATTR_WIPHY_FREQ = 38,
+  OVR_WIFI_ATTR_SCAN_FLAGS = 158,
   OVR_WIFI_ATTR_BSS = 47,
   OVR_WIFI_ATTR_SSID = 52,
   OVR_WIFI_ATTR_AUTH_TYPE = 53,
@@ -107,7 +115,6 @@ enum {
   OVR_WIFI_ATTR_SURVEY_INFO = 84,
   OVR_WIFI_ATTR_TX_POWER_LEVEL = 98,
   OVR_WIFI_ATTR_WDEV = 153,
-  OVR_WIFI_ATTR_SCAN_FLAGS = 158,
   OVR_WIFI_ATTR_SURVEY_RADIO_STATS = 218,
   OVR_WIFI_ATTR_STA_INFO = 21,
 };
@@ -158,6 +165,9 @@ static int wfi_open(void)
   int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
   if (fd < 0)
     return -1;
+  /* NLMSGERR_ATTR_MSG extack: ask the kernel to embed error strings. */
+  int one = 1;
+  setsockopt(fd, SOL_NETLINK, NETLINK_EXT_ACK, &one, sizeof(one));
   struct sockaddr_nl a;
   memset(&a, 0, sizeof(a));
   a.nl_family = AF_NETLINK;
@@ -277,6 +287,24 @@ static int wfi_request(int fd, struct nlmsghdr *h)
         return 0;
       if (in->nlmsg_type == NLMSG_ERROR) {
         struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(in);
+        if (getenv("OVR_WIFI_DEBUG") && e->error) {
+          /* extack: NLMSGERR_ATTR_MSG (1). Attr offset depends on how
+           * much of the original message the kernel embedded: try both
+           * the header-only and the full-embed layouts. */
+          unsigned cands[2] = {
+              NLMSG_ALIGN(sizeof(struct nlmsgerr)),
+              4u + NLMSG_ALIGN(e->msg.nlmsg_len)};
+          for (int c = 0; c < 2; c++) {
+            unsigned off = cands[c];
+            if (off + 4 > in->nlmsg_len)
+              continue;
+            int xlen = (int)(in->nlmsg_len - off);
+            struct rtattr *xa = (struct rtattr *)((uint8_t *)e + off);
+            for (; RTA_OK(xa, xlen); xa = RTA_NEXT(xa, xlen))
+              if ((xa->rta_type & NLA_TYPE_MASK) == 1)
+                fprintf(stderr, "DBG extack: %s\n", (char *)RTA_DATA(xa));
+          }
+        }
         return e->error == 0 ? 0 : e->error;
       }
     }
@@ -594,7 +622,7 @@ int ovr_wifi_station_info(const char *dev, ovr_wifi_station_info_t *s)
 
 /* ---- scan (TRIGGER_SCAN + GET_SCAN) ---- */
 
-int ovr_wifi_scan_trigger(const char *dev)
+int ovr_wifi_scan_trigger(const char *dev, bool flush)
 {
   unsigned ifi = ifindex_valid(dev);
   if (!ifi)
@@ -615,6 +643,15 @@ int ovr_wifi_scan_trigger(const char *dev)
   struct rtattr *a =
       (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + 4);
   int alen = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &ifi, sizeof(ifi));
+  if (flush) {
+    /* NL80211_SCAN_FLAG_FLUSH: expire entries from previous scans —
+     * kills immortal stale BSS entries (e.g. a zero-BSSID beacon seen
+     * before an addr fix) that CONNECT would otherwise latch onto. */
+    uint32_t flags = 2;
+    struct rtattr *a2 = (struct rtattr *)
+        ((uint8_t *)req + NLMSG_ALIGN(NLMSG_LENGTH(4)) + alen);
+    alen += attr_put(a2, OVR_WIFI_ATTR_SCAN_FLAGS, &flags, sizeof(flags));
+  }
   h->nlmsg_len = (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(4)) + alen);
   int rc = wfi_request(fd, h);
   close(fd);
@@ -896,6 +933,500 @@ int ovr_wifi_survey(const char *dev, ovr_wifi_survey_t *out, int n, int *count)
   }
   close(fd);
   return 0;
+}
+
+/* ---- softap (M3b): NEW_INTERFACE + link up + START_AP ---- */
+
+/* SIOCSIFFLAGS link-up. 0 = ok, -1 = error. */
+static int wfi_link_up(const char *ifname)
+{
+  int s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s < 0)
+    return -1;
+  struct ifreq ir;
+  memset(&ir, 0, sizeof(ir));
+  strncpy(ir.ifr_name, ifname, IFNAMSIZ - 1);
+  int rc = -1;
+  if (ioctl(s, SIOCGIFFLAGS, &ir) == 0) {
+    ir.ifr_flags |= IFF_UP;
+    rc = ioctl(s, SIOCSIFFLAGS, &ir) < 0 ? -1 : 0;
+  }
+  close(s);
+  return rc;
+}
+
+/* DS Parameter Set channel number from a frequency. */
+static uint8_t wfi_freq_to_channel(uint32_t freq_mhz)
+{
+  if (freq_mhz >= 2407 && freq_mhz < 2500)
+    return (uint8_t)((freq_mhz - 2407) / 5);
+  if (freq_mhz >= 4900 && freq_mhz < 5900)
+    return (uint8_t)((freq_mhz - 5000) / 5);
+  return 0;
+}
+
+/* NEW_INTERFACE: WIPHY + IFNAME + IFTYPE (fd already open). */
+static int wfi_new_iface(int fd, uint32_t wiphy, const char *ifname,
+                         uint32_t iftype)
+{
+  uint8_t req[256] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)req;
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+  h->nlmsg_seq = 7;
+  h->nlmsg_pid = 0;
+  struct ovr_genlmsghdr *g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  g->cmd = OVR_WIFI_CMD_NEW_INTERFACE;
+  g->version = 1;
+  g->resv = 0;
+  uint8_t *p = req + NLMSG_ALIGN(NLMSG_LENGTH(4));
+  struct rtattr *a = (struct rtattr *)p;
+  int n = attr_put(a, OVR_WIFI_ATTR_WIPHY, &wiphy, sizeof(wiphy));
+  p += n;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_IFNAME, ifname, strlen(ifname) + 1);
+  p += n;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_IFTYPE, &iftype, sizeof(iftype));
+  p += n;
+  h->nlmsg_len = (unsigned)(p - req);
+  if (getenv("OVR_WIFI_DEBUG")) {
+    fprintf(stderr, "DBG new_iface len=%u:", h->nlmsg_len);
+    for (unsigned i = 0; i < h->nlmsg_len; i++)
+      fprintf(stderr, " %02x", req[i]);
+    fprintf(stderr, "\n");
+  }
+  int rc = wfi_request(fd, h);
+  if (getenv("OVR_WIFI_DEBUG"))
+    fprintf(stderr, "DBG new_iface(%s) rc=%d\n", ifname, rc);
+  return rc;
+}
+
+/* Resolve the parent's wiphy, then create a vif of the given type.
+ * 0 ok, -1 bad args, -2 parent absent / ifname exists. */
+int ovr_wifi_iface_add(const char *parent, const char *ifname, uint32_t iftype)
+{
+  if (!parent[0] || !ifname[0] || !ovr_devname_valid(ifname))
+    return -1;
+  unsigned pifi = ifindex_valid(parent);
+  if (!pifi)
+    return -2;
+  if (ifindex_valid(ifname))
+    return -2;
+  uint32_t wiphy = 0, freq0 = 0, txp = 0;
+  uint8_t viftype = 0;
+  char pssid[33] = {0};
+  if (iface_info(pifi, &viftype, &wiphy, pssid, sizeof(pssid), &freq0,
+                 &txp) < 0)
+    return -2;
+  int fd = wfi_net_open();
+  if (fd < 0)
+    return -1;
+  int rc = wfi_new_iface(fd, wiphy, ifname, iftype);
+  close(fd);
+  return rc;
+}
+
+/* NL80211_CMD_CONNECT on a station vif (open network: no auth attrs).
+ * The ack means "accepted"; auth/assoc complete asynchronously.
+ * `bssid` (optional, ATTR_MAC) forces the target BSS — wcn's connect
+ * selection otherwise picks a stale cache entry. */
+int ovr_wifi_connect(const char *dev, const char *ssid, uint32_t freq_mhz,
+                     const char *bssid)
+{
+  if (!dev[0] || !ssid[0])
+    return -1;
+  unsigned ifi = ifindex_valid(dev);
+  if (!ifi)
+    return -2;
+  /* CONNECT on a down netdev returns ENETDOWN. */
+  if (wfi_link_up(dev) < 0)
+    return -1;
+  int fd = wfi_net_open();
+  if (fd < 0)
+    return -1;
+  uint8_t req[256] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)req;
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 11;
+  h->nlmsg_pid = 0;
+  struct ovr_genlmsghdr *g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  g->cmd = OVR_WIFI_CMD_CONNECT;
+  g->version = 1;
+  g->resv = 0;
+  uint8_t *p = req + NLMSG_ALIGN(NLMSG_LENGTH(4));
+  struct rtattr *a = (struct rtattr *)p;
+  int n = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &ifi, sizeof(ifi));
+  p += n;
+  size_t sl = strlen(ssid);
+  if (sl > 32)
+    sl = 32;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_SSID, ssid, sl);
+  p += n;
+  if (freq_mhz) {
+    a = (struct rtattr *)p;
+    n = attr_put(a, OVR_WIFI_ATTR_WIPHY_FREQ, &freq_mhz, sizeof(freq_mhz));
+    p += n;
+  }
+  if (bssid && bssid[0]) {
+    uint8_t mac[6];
+    if (sscanf(bssid, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1],
+               &mac[2], &mac[3], &mac[4], &mac[5]) == 6) {
+      a = (struct rtattr *)p;
+      n = attr_put(a, OVR_WIFI_ATTR_MAC, mac, sizeof(mac));
+      p += n;
+    }
+  }
+  h->nlmsg_len = (unsigned)(p - req);
+  int rc = wfi_request(fd, h);
+  close(fd);
+  return rc;
+}
+
+int ovr_wifi_disconnect(const char *dev)
+{
+  unsigned ifi = ifindex_valid(dev);
+  if (!dev[0] || !ifi)
+    return -2;
+  int fd = wfi_net_open();
+  if (fd < 0)
+    return -1;
+  uint8_t req[64] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)req;
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 12;
+  h->nlmsg_pid = 0;
+  struct ovr_genlmsghdr *g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  g->cmd = OVR_WIFI_CMD_DISCONNECT;
+  g->version = 1;
+  g->resv = 0;
+  struct rtattr *a = (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + 4);
+  int n = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &ifi, sizeof(ifi));
+  h->nlmsg_len = (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(4)) + n);
+  int rc = wfi_request(fd, h);
+  close(fd);
+  return rc;
+}
+
+/* AUTHENTICATE + ASSOCIATE against an explicit BSSID (open network).
+ * Deterministic alternative to CONNECT: cfg80211's connect picks a BSS
+ * by SSID+freq and can latch onto a stale/zero-BSSID cache entry, while
+ * assoc_bss() looks the BSS up by (chan, bssid, ssid). Both commands
+ * require MAC + WIPHY_FREQ + SSID (v6.6 nl80211_authenticate /
+ * nl80211_assoc_bss). */
+int ovr_wifi_auth_assoc(const char *dev, const char *ap_mac,
+                        const char *ssid, uint32_t freq_mhz)
+{
+  if (!dev[0] || !ap_mac[0] || !ssid[0])
+    return -1;
+  unsigned ifi = ifindex_valid(dev);
+  if (!ifi)
+    return -2;
+  uint8_t mac[6];
+  if (sscanf(ap_mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1],
+             &mac[2], &mac[3], &mac[4], &mac[5]) != 6)
+    return -1;
+  if (wfi_link_up(dev) < 0)
+    return -1;
+  int fd = wfi_net_open();
+  if (fd < 0)
+    return -1;
+  size_t sl = strlen(ssid);
+  if (sl > 32)
+    sl = 32;
+
+  uint8_t req[256] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)req;
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 13;
+  h->nlmsg_pid = 0;
+  struct ovr_genlmsghdr *g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  g->cmd = OVR_WIFI_CMD_AUTHENTICATE;
+  g->version = 1;
+  g->resv = 0;
+  uint8_t *p = req + NLMSG_ALIGN(NLMSG_LENGTH(4));
+  struct rtattr *a = (struct rtattr *)p;
+  int n = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &ifi, sizeof(ifi));
+  p += n;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_MAC, mac, sizeof(mac));
+  p += n;
+  uint32_t auth_open = 0; /* NL80211_AUTHTYPE_OPEN_SYSTEM */
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_AUTH_TYPE, &auth_open, sizeof(auth_open));
+  p += n;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_SSID, ssid, sl);
+  p += n;
+  if (freq_mhz) {
+    a = (struct rtattr *)p;
+    n = attr_put(a, OVR_WIFI_ATTR_WIPHY_FREQ, &freq_mhz, sizeof(freq_mhz));
+    p += n;
+  }
+  h->nlmsg_len = (unsigned)(p - req);
+  int rc = wfi_request(fd, h);
+  if (getenv("OVR_WIFI_DEBUG"))
+    fprintf(stderr, "DBG auth rc=%d\n", rc);
+  if (rc < 0) {
+    close(fd);
+    return rc;
+  }
+  /* The auth ACK means "accepted", not "authenticated": the AP's auth
+   * response lands ~20ms later. Firing ASSOCIATE immediately hits the
+   * driver mid-auth -> EBUSY. Give the auth response time to land. */
+  usleep(150000);
+
+  /* ASSOCIATE: same addressing attrs, no auth type. */
+  memset(req, 0, sizeof(req));
+  h = (struct nlmsghdr *)req;
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 14;
+  h->nlmsg_pid = 0;
+  g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  g->cmd = OVR_WIFI_CMD_ASSOCIATE;
+  g->version = 1;
+  g->resv = 0;
+  p = req + NLMSG_ALIGN(NLMSG_LENGTH(4));
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &ifi, sizeof(ifi));
+  p += n;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_MAC, mac, sizeof(mac));
+  p += n;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_SSID, ssid, sl);
+  p += n;
+  if (freq_mhz) {
+    a = (struct rtattr *)p;
+    n = attr_put(a, OVR_WIFI_ATTR_WIPHY_FREQ, &freq_mhz, sizeof(freq_mhz));
+    p += n;
+  }
+  h->nlmsg_len = (unsigned)(p - req);
+  rc = wfi_request(fd, h);
+  if (getenv("OVR_WIFI_DEBUG"))
+    fprintf(stderr, "DBG assoc rc=%d\n", rc);
+  close(fd);
+  return rc;
+}
+
+int ovr_wifi_ap_create(const char *parent, const char *ifname,
+                       const char *ssid, uint32_t freq_mhz,
+                       uint32_t beacon_interval_tu)
+{
+  if (!parent[0] || !ifname[0] || !ssid[0] || !ovr_devname_valid(ifname))
+    return -1;
+  unsigned pifi = ifindex_valid(parent);
+  if (!pifi)
+    return -2;
+  if (ifindex_valid(ifname))
+    return -2; /* exists already */
+  if (beacon_interval_tu == 0)
+    beacon_interval_tu = 100;
+
+  uint32_t wiphy = 0, freq0 = 0, txp = 0;
+  uint8_t iftype = 0;
+  char pssid[33] = {0};
+  if (iface_info(pifi, &iftype, &wiphy, pssid, sizeof(pssid), &freq0, &txp) < 0)
+    return -2;
+  if (!freq_mhz)
+    freq_mhz = freq0; /* evil twin: same channel as the parent's AP */
+
+  int fd = wfi_net_open();
+  if (fd < 0)
+    return -1;
+
+  /* 1. NEW_INTERFACE: WIPHY (parent) + IFNAME + IFTYPE=AP */
+  int rc = wfi_new_iface(fd, wiphy, ifname, OVR_WIFI_IFTYPE_AP);
+  if (rc < 0) {
+    close(fd);
+    return rc;
+  }
+
+  /* 2. link up */
+  int lup = wfi_link_up(ifname);
+  if (getenv("OVR_WIFI_DEBUG"))
+    fprintf(stderr, "DBG link_up(%s) rc=%d\n", ifname, lup);
+  if (lup < 0) {
+    (void)ovr_wifi_ap_remove(ifname);
+    close(fd);
+    return -1;
+  }
+
+  /* 3. START_AP: BEACON_HEAD = full 802.11 mgmt beacon header (36 B:
+   * frame control, duration, addr1/2/3, seq, timestamp, beacon interval,
+   * capability — validate_beacon_head walks IEs from byte 36) followed by
+   * SSID + supported-rates + DS-set IEs. BEACON_INTERVAL (TU),
+   * DTIM_PERIOD, WIPHY_FREQ, SSID — all required by nl80211_start_ap
+   * except WIPHY_FREQ/SSID (v6.6).
+   * OVR_HEAD knob (debug): hdr|ssid|sr|srd(default)|ht — which IEs go
+   * into the head; iwlwifi was silent with some variants. */
+  const char *hmode = getenv("OVR_HEAD");
+  if (!hmode)
+    hmode = "srd";
+  uint8_t head[160] = {0};
+  head[0] = 0x80; /* frame control: management, beacon subtype */
+  /* duration/addr/seq/timestamp left zero — the driver fills them. */
+  head[32] = (uint8_t)(beacon_interval_tu & 0xFF); /* beacon interval, LE */
+  head[33] = (uint8_t)(beacon_interval_tu >> 8);
+  head[34] = 0x11; /* capability: ESS | short preamble, LE */
+  size_t hl = 36;
+  size_t sl = strlen(ssid);
+  if (sl > 32)
+    sl = 32;
+  if (strcmp(hmode, "hdr") != 0) {
+    head[hl++] = 0; /* SSID element id */
+    head[hl++] = (uint8_t)sl;
+    memcpy(head + hl, ssid, sl);
+    hl += sl;
+  }
+  static const uint8_t rates[] = {0x82, 0x84, 0x8B, 0x96, /* basic 1..11 */
+                                  0x0C, 0x12, 0x18, 0x24, 0x30, 0x48};
+  if (strcmp(hmode, "sr") == 0 || strcmp(hmode, "srd") == 0 ||
+      strcmp(hmode, "ht") == 0) {
+    head[hl++] = 1; /* supported rates element id */
+    head[hl++] = (uint8_t)sizeof(rates);
+    memcpy(head + hl, rates, sizeof(rates));
+    hl += sizeof(rates);
+  }
+  if (strcmp(hmode, "srd") == 0 || strcmp(hmode, "ht") == 0) {
+    if (freq_mhz) {
+      head[hl++] = 3; /* DS Parameter Set */
+      head[hl++] = 1;
+      head[hl++] = wfi_freq_to_channel(freq_mhz);
+    }
+  }
+  if (strcmp(hmode, "ht") == 0) {
+    /* HT capabilities IE (id 45, len 26): minimal HT caps */
+    head[hl++] = 45;
+    head[hl++] = 26;
+    head[hl + 0] = 0x00; /* HT caps info: ldpa... */
+    head[hl + 1] = 0x07; /* max A-MSDU... */
+    hl += 26;
+  }
+  /* Addresses: addr1 = broadcast, addr2/3 = this vif's MAC (hostapd
+   * style). Some drivers transmit the template addresses verbatim —
+   * zeroed addr2/3 made the iwlwifi AP invisible over the air. */
+  {
+    int as = socket(AF_INET, SOCK_DGRAM, 0);
+    if (as >= 0) {
+      struct ifreq air;
+      memset(&air, 0, sizeof(air));
+      strncpy(air.ifr_name, ifname, IFNAMSIZ - 1);
+      if (ioctl(as, SIOCGIFHWADDR, &air) == 0) {
+        const uint8_t *m = (const uint8_t *)air.ifr_hwaddr.sa_data;
+        memset(head + 4, 0xFF, 6); /* DA = broadcast */
+        memcpy(head + 10, m, 6);   /* SA */
+        memcpy(head + 16, m, 6);   /* BSSID */
+      }
+      close(as);
+    }
+  }
+
+  uint8_t req[512] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)req;
+  struct ovr_genlmsghdr *g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 8;
+  h->nlmsg_pid = 0;
+  g->cmd = OVR_WIFI_CMD_START_AP;
+  g->version = 1;
+  g->resv = 0;
+  unsigned apifi = ifindex_valid(ifname);
+  if (!apifi) {
+    close(fd);
+    return -1;
+  }
+  uint8_t *p = req + NLMSG_ALIGN(NLMSG_LENGTH(4));
+  struct rtattr *a = (struct rtattr *)p;
+  int n;
+  n = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &apifi, sizeof(apifi));
+  p += n;
+  uint32_t bi = beacon_interval_tu;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_BEACON_INTERVAL, &bi, sizeof(bi));
+  p += n;
+  uint32_t dtim = 2;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_DTIM_PERIOD, &dtim, sizeof(dtim));
+  p += n;
+  a = (struct rtattr *)p;
+  n = attr_put(a, OVR_WIFI_ATTR_BEACON_HEAD, head, hl);
+  p += n;
+  if (freq_mhz) {
+    a = (struct rtattr *)p;
+    n = attr_put(a, OVR_WIFI_ATTR_WIPHY_FREQ, &freq_mhz, sizeof(freq_mhz));
+    p += n;
+  }
+  a = (struct rtattr *)p;
+  /* SSID attr WITHOUT NUL: wcn rebuilds the beacon's SSID IE from this
+   * attribute, so a NUL here makes the over-air SSID IE 1 byte longer
+   * than the scan/assoc SSID (datalen != ssid_len -> is_bss false ->
+   * "BSS not found"). Keep it strlen-exact. */
+  n = attr_put(a, OVR_WIFI_ATTR_SSID, ssid, sl);
+  p += n;
+  h->nlmsg_len = (unsigned)(p - req);
+  rc = wfi_request(fd, h);
+  if (getenv("OVR_WIFI_DEBUG"))
+    fprintf(stderr, "DBG start_ap rc=%d\n", rc);
+  close(fd);
+  if (rc < 0) {
+    (void)ovr_wifi_ap_remove(ifname); /* rollback */
+    return rc;
+  }
+  return 0;
+}
+
+int ovr_wifi_ap_remove(const char *ifname)
+{
+  if (!ifname[0] || !ovr_devname_valid(ifname))
+    return -1;
+  unsigned ifi = ifindex_valid(ifname);
+  if (!ifi)
+    return 0; /* idempotent: already gone */
+  int fd = wfi_net_open();
+  if (fd < 0)
+    return -1;
+
+  /* STOP_AP — best effort ("not running" is fine) */
+  uint8_t req[128] = {0};
+  struct nlmsghdr *h = (struct nlmsghdr *)req;
+  struct rtattr *a;
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 9;
+  h->nlmsg_pid = 0;
+  struct ovr_genlmsghdr *g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  g->cmd = OVR_WIFI_CMD_STOP_AP;
+  g->version = 1;
+  g->resv = 0;
+  a = (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + 4);
+  int n = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &ifi, sizeof(ifi));
+  h->nlmsg_len = (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(4)) + n);
+  (void)wfi_request(fd, h);
+
+  /* DEL_INTERFACE */
+  memset(req, 0, sizeof(req));
+  h = (struct nlmsghdr *)req;
+  h->nlmsg_type = s_family_id;
+  h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  h->nlmsg_seq = 10;
+  h->nlmsg_pid = 0;
+  g = (struct ovr_genlmsghdr *)NLMSG_DATA(h);
+  g->cmd = OVR_WIFI_CMD_DEL_INTERFACE;
+  g->version = 1;
+  g->resv = 0;
+  a = (struct rtattr *)((uint8_t *)NLMSG_DATA(h) + 4);
+  n = attr_put(a, OVR_WIFI_ATTR_IFINDEX, &ifi, sizeof(ifi));
+  h->nlmsg_len = (unsigned)(NLMSG_ALIGN(NLMSG_LENGTH(4)) + n);
+  int rc = wfi_request(fd, h);
+  close(fd);
+  return rc < 0 ? rc : 0;
 }
 
 /* Current-association BSSID from the kernel scan cache: the BSS whose

@@ -124,10 +124,97 @@ reply: scan sorts by signal desc and caps at 24 BSS.
   6 mutations, spoofer −k 200) — 1.86 Mbit sustained through the phone,
   matching M2's 1.85.
 
-## M3b — softap evil-twin (next)
+## M3b — softap evil-twin
 
-AP flow: `NEW_INTERFACE` (IFNAME, IFTYPE=AP, WDEV/WIPHY) →
-IFF_UP → `START_AP` (BEACON_INTERVAL, DTIM_PERIOD,
-`BEACON_HEAD` required; WIPHY_FREQ/SSID optional). Undo = STOP_AP +
-DEL_INTERFACE, mirrored in the session engine. `SET_BSS` (cmd 25) is
-the change-association hook for the evil-twin half.
+AP flow: `NEW_INTERFACE` (WIPHY=parent, IFNAME, IFTYPE=AP) → link up
+(SIOCSIFFLAGS ioctl) → `START_AP` (BEACON_INTERVAL/DTIM_PERIOD +
+BEACON_HEAD required; WIPHY_FREQ/SSID optional). Undo = STOP_AP +
+DEL_INTERFACE via the session engine (`ap.del:` / `iface.del:` undo
+cmds, idempotent). `SET_BSS` (cmd 25) is the change-association hook
+for the evil-twin half (not yet used).
+
+Commands: `wifi.ap.start {parent, ifname, ssid[, freq_mhz,
+beacon_interval_tu]}` (session-gated mutation), `wifi.ap.stop {ifname}`
+(idempotent, ungated), `wifi.iface.add {parent, ifname, iftype}`
+(station|ap|monitor|mesh_point|p2p_go — the victim-side vif),
+`wifi.connect {dev, ssid[, freq_mhz]}` (NL80211 connect, async),
+`wifi.assoc {dev, bssid, ssid[, freq_mhz]}` (AUTHENTICATE+ASSOCIATE
+against an explicit BSSID), `wifi.disconnect {dev}`.
+
+### Wire facts verified live (Dec 2026)
+
+- **BEACON_HEAD is a full 36-byte mgmt beacon header** (frame control,
+  duration, addr1/2/3, seq, timestamp, beacon interval, capability)
+  followed by the IEs — `validate_beacon_head` walks IEs from byte 36.
+  An IE-only blob is EINVAL.
+- **addr2/addr3 must be filled with the vif MAC** (addr1 = broadcast):
+  iwlwifi transmits the template addresses verbatim — zeroed addr2/3
+  made the AP "up" but invisible over the air (the phone never saw the
+  beacon; wcn overwrites them, which is why the phone-side AP worked
+  first try).
+- **Regdomain can veto beaconing**: world reg (country 00) marks the
+  5 GHz ranges PASSIVE-SCAN / no-IR → START_AP EINVAL on 5180/5785,
+  works on 2.4G ch1. `iw phy` prints `(no IR)` per frequency — that is
+  the check to trust.
+- **A single radio cannot see its own AP's beacon in its own scan**
+  (TX and RX are exclusive; the co-located beacon is never RX-ed). The
+  AP is visible to *external* radios only. Consequence: a client vif on
+  the same radio stalls in CONNECT (BSS never found), while an external
+  device associates fine.
+- **CONNECT picks a BSS by SSID+freq** and can latch onto a stale
+  zero-BSSID cache entry (from before an addr fix) — dmesg showed
+  `Connect with 00:00:00:**:**:00 ... FAILURE`. The deterministic path
+  is AUTHENTICATE+ASSOCIATE with an explicit BSSID: `nl80211_assoc_bss`
+  looks the BSS up by (chan, bssid, ssid), skipping selection.
+- **DEL_INTERFACE is deferred** (cfg80211 destroy work): pause ~1.2s
+  between an ap.stop and a same-name ap.start, else EEXIST/EINVAL.
+- **NetworkManager + wpa_supplicant grab foreign wifi vifs on the host**
+  (AP vif flips to managed, link-up EBUSY, "couldn't grab this
+  interface"). For AP tests run with them stopped, or expect the flip.
+- AUTHENTICATE/ASSOCIATE (v6.6): cmd 37/38; both require MAC + SSID +
+  WIPHY_FREQ (assoc via `nl80211_assoc_bss`); open system = auth type 0.
+  CONNECT=46, DISCONNECT=48.
+- **The START_AP SSID attribute must be strlen-exact (no NUL).** wcn
+  rebuilds the beacon's SSID IE from this attribute, so a NUL-terminated
+  attr makes the over-air SSID IE one byte longer than the scan/assoc
+  SSID — `is_bss` compares `ssid_elem->datalen != ssid_len` and fails,
+  and AUTHENTICATE/ASSOCIATE answer "BSS not found in scan results"
+  (extack) even though the scan lists the BSS. Found via ftrace
+  function_graph on `__cfg80211_get_bss` + `iw scan` showing
+  `SSID: OVS-EVIL\x00`.
+- **AUTH→ASSOC needs a gap.** The AUTHENTICATE ack means "accepted",
+  not "authenticated"; the AP's auth response lands ~20 ms later. An
+  ASSOCIATE fired immediately hits the driver mid-auth → EBUSY.
+  `ovr_wifi_auth_assoc` sleeps 150 ms between the two.
+- **SCAN_FLAG_FLUSH (attr 158, val 2)** expires previous-scan BSS
+  entries (`__cfg80211_bss_expire`); without it, stale entries (e.g. a
+  zero-BSSID beacon from before an addr fix) stay immortal and CONNECT
+  latches onto them. `wifi.scan {flush:1}`. Also: wpa/NM background
+  scans make a concurrent TRIGGER answer EBUSY — retry or stop them.
+- **NETLINK_EXT_ACK** (setsockopt on the nl socket) makes the kernel
+  embed `NLMSGERR_ATTR_MSG` error strings; the daemon prints them under
+  `OVR_WIFI_DEBUG`. That extack ("BSS not found" vs "expired" vs
+  "cannot be used") is what finally localised the SSID-NUL bug.
+
+### Live status — E2E VERIFIED
+
+Cross-device association works and is confirmed from **both** sides:
+
+- **Host victim → phone AP**: host station vif `ovscl3` (iwlwifi)
+  associates with the phone's `ovsap0` AP vif (wcn) @ 2412.
+  `iw dev ovscl3 link` → `Connected to 0c:32:3a:f2:79:39, SSID OVS-EVIL,
+  freq 2412, RX 14584 B / TX 800 B`; daemon status bssid/signal match;
+  **phone `wifi.stations ovsap0` → 1 station `94:b6:09:63:d8:15`
+  (the host vif), −14 dBm**.
+- **Phone AP → host visibility**: phone AP beacon visible to the host
+  at −12…−15 dBm; host AP beacon visible to the phone at −5 dBm.
+- The reverse victim (phone station vif → host AP) is blocked by a wcn
+  limitation, not a protocol one: **wcn will not connect a second STA
+  vif** — `ovsap1` fails against any AP (`Connect with 00:00:00… FAILURE
+  reason 1 status 65528`) even with an explicit BSSID and wlan0 down.
+  So on this phone the victim must live on the *other* device.
+- Host regression: **95/95** (03:30, 04:8, 05:23, 06:17, 07:17).
+  `07_ap` is self-contained — it stops wpa/NM and restores them on
+  EXIT, so the whole suite passes in one run.
+
+

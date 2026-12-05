@@ -26,6 +26,7 @@ typedef enum {
   MUT_PROP,
   MUT_ROUTE,
   MUT_NAT,
+  MUT_WIFI_AP,
 } mut_kind_t;
 
 typedef struct {
@@ -182,9 +183,36 @@ int ovr_wifi_status(const char *dev, ovr_wifi_status_t *st);
 int ovr_wifi_station_info(const char *dev, ovr_wifi_station_info_t *s);
 int ovr_wifi_station_dump(const char *dev, ovr_wifi_station_info_t *out, int n,
                           int *count);
-int ovr_wifi_scan_trigger(const char *dev);
+int ovr_wifi_scan_trigger(const char *dev, bool flush);
 int ovr_wifi_scan_results(const char *dev, ovr_wifi_scan_bss_t *out, int n,
                           int *count);
 int ovr_wifi_survey(const char *dev, ovr_wifi_survey_t *out, int n, int *count);
+
+/* wifi AP (M3b): softap evil-twin lifecycle over nl80211.
+ * create: NEW_INTERFACE (WIPHY=parent's wiphy, IFNAME, IFTYPE=AP) →
+ * link up (ioctl) → START_AP (BEACON_INTERVAL/DTIM_PERIOD + BEACON_HEAD
+ * with SSID+rates IEs, WIPHY_FREQ, SSID). remove: STOP_AP + DEL_INTERFACE.
+ * 0 = ok, -1 = bad args/socket, -2 = parent absent or ifname exists,
+ * negative = kernel errno. */
+int ovr_wifi_ap_create(const char *parent, const char *ifname,
+                       const char *ssid, uint32_t freq_mhz,
+                       uint32_t beacon_interval_tu);
+int ovr_wifi_ap_remove(const char *ifname);
+
+/* Plain vif of any nl80211 iftype (no link-up, no START_AP): the
+ * station-vif half of the evil-twin E2E (a client vif that CONNECTs
+ * to our AP). Same return convention as ovr_wifi_ap_create. */
+int ovr_wifi_iface_add(const char *parent, const char *ifname, uint32_t iftype);
+
+/* NL80211_CMD_CONNECT (open network) on a station vif; ack = accepted,
+ * auth/assoc complete asynchronously. DISCONNECT mirror. */
+int ovr_wifi_connect(const char *dev, const char *ssid, uint32_t freq_mhz,
+                     const char *bssid);
+int ovr_wifi_disconnect(const char *dev);
+
+/* AUTHENTICATE + ASSOCIATE against an explicit BSSID (deterministic
+ * alternative to CONNECT — see netlink_wifi.c). */
+int ovr_wifi_auth_assoc(const char *dev, const char *ap_mac,
+                        const char *ssid, uint32_t freq_mhz);
 
 #endif /* OVERSEER_H */
